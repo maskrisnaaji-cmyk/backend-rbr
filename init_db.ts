@@ -294,7 +294,8 @@ async function initDb() {
       cover_image VARCHAR(255) NULL,
       synopsis TEXT NULL,
       year VARCHAR(10) NULL DEFAULT '2024',
-      digital_url TEXT NULL
+      digital_url TEXT NULL,
+      efaksimili_url TEXT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `);
   await ensureColumn(connection, 'books', 'code', 'VARCHAR(50) NULL');
@@ -306,6 +307,7 @@ async function initDb() {
   await ensureColumn(connection, 'books', 'synopsis', 'TEXT NULL');
   await ensureColumn(connection, 'books', 'year', "VARCHAR(10) NULL DEFAULT '2024'");
   await ensureColumn(connection, 'books', 'digital_url', 'TEXT NULL');
+  await ensureColumn(connection, 'books', 'efaksimili_url', 'TEXT NULL');
 
   // ─── TABEL 8: BOOK_LOANS (Peminjaman & Riwayat Buku) ─────────────────────────
   await connection.query(`

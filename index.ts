@@ -4,9 +4,16 @@ import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import path from 'path';
+import fs from 'fs';
 import dotenv from 'dotenv';
 
 dotenv.config({ path: path.resolve(__dirname, '.env') });
+
+// Pastikan folder publik untuk uploads dan efaksimili tersedia
+const efaksimiliDir = path.join(__dirname, 'uploads', 'efaksimili');
+if (!fs.existsSync(efaksimiliDir)) {
+  fs.mkdirSync(efaksimiliDir, { recursive: true });
+}
 
 import authRoutes from './routes/authRoutes';
 import menuRoutes from './routes/menuRoutes';
@@ -65,7 +72,9 @@ app.use((req: any, _res: Response, next: NextFunction) => {
 // ════════════════════════════════════════════════════════════════
 // 2. HELMET — security headers HTTP
 // ════════════════════════════════════════════════════════════════
-app.use(helmet());
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+}));
 
 // ════════════════════════════════════════════════════════════════
 // 3. RATE LIMITER — untuk endpoint autentikasi (429)
@@ -81,10 +90,12 @@ const authLimiter = rateLimit({
 });
 
 // ════════════════════════════════════════════════════════════════
-// 4. CORS + BODY PARSER
+// 4. CORS + BODY PARSER + STATIC FILES
 // ════════════════════════════════════════════════════════════════
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 // ════════════════════════════════════════════════════════════════
 // 5. ROUTES

@@ -5,8 +5,10 @@ import {
   createBook as createBookModel,
   updateBook as updateBookModel,
   deleteBook as deleteBookModel,
+  updateBookEfaksimili,
   syncBookAvailabilityModel,
 } from '../models/bookModel';
+import { getPublicEfaksimiliUrl } from '../middleware/uploadMiddleware';
 
 const normalizeBook = (b: any) => {
   const rawStatus = (b.status || '').trim();
@@ -15,6 +17,13 @@ const normalizeBook = (b: any) => {
     rawStatus.toUpperCase() === 'TERSEDIA' ||
     rawStatus.toLowerCase().includes('tersedia');
   const status = isAvailable ? 'TERSEDIA' : 'DIPINJAM';
+
+  const efaksimiliUrl =
+    b.efaksimili_url ||
+    b.efaksimiliUrl ||
+    b.digital_url ||
+    b.digitalUrl ||
+    '';
 
   return {
     ...b,
@@ -25,8 +34,10 @@ const normalizeBook = (b: any) => {
     image: b.cover_image || b.image || '',
     imageUrl: b.cover_image || b.image || '',
     coverImage: b.cover_image || b.image || '',
-    digital_url: b.digital_url !== undefined && b.digital_url !== null ? b.digital_url : (b.digitalUrl || ''),
-    digitalUrl: b.digital_url !== undefined && b.digital_url !== null ? b.digital_url : (b.digitalUrl || ''),
+    efaksimili_url: efaksimiliUrl,
+    efaksimiliUrl: efaksimiliUrl,
+    digital_url: efaksimiliUrl,
+    digitalUrl: efaksimiliUrl,
   };
 };
 
@@ -85,7 +96,26 @@ export const getBookById = async (req: Request, res: Response) => {
 // POST /api/books — Tambah buku baru
 export const createBook = async (req: Request, res: Response) => {
   try {
-    const { code, title, author, category, rack_location, shelfLocation, status, borrower, cover_image, coverImage, image, imageUrl, synopsis, year, digital_url, digitalUrl } = req.body;
+    const {
+      code,
+      title,
+      author,
+      category,
+      rack_location,
+      shelfLocation,
+      status,
+      borrower,
+      cover_image,
+      coverImage,
+      image,
+      imageUrl,
+      synopsis,
+      year,
+      digital_url,
+      digitalUrl,
+      efaksimili_url,
+      efaksimiliUrl,
+    } = req.body;
 
     const bookTitle = title;
     const bookCode = code || `NSS-${Date.now().toString().slice(-4)}`;
@@ -101,7 +131,11 @@ export const createBook = async (req: Request, res: Response) => {
     const bookCover = cover_image || coverImage || image || imageUrl || '';
     const bookSynopsis = synopsis || '';
     const bookYear = year || '2024';
-    const bookDigitalUrl = digital_url !== undefined ? digital_url : (digitalUrl !== undefined ? digitalUrl : null);
+
+    // Dukung upload file PDF langsung maupun pengiriman URL string
+    const uploadedPdfUrl = req.file ? getPublicEfaksimiliUrl(req, req.file.filename) : null;
+    const bookEfaksimiliUrl = uploadedPdfUrl || efaksimili_url || efaksimiliUrl || digital_url || digitalUrl || null;
+    const bookDigitalUrl = bookEfaksimiliUrl;
 
     if (!bookTitle) {
       return res.status(400).json({ message: 'Judul buku wajib diisi.' });
@@ -118,7 +152,8 @@ export const createBook = async (req: Request, res: Response) => {
       bookCover,
       bookSynopsis,
       bookYear,
-      bookDigitalUrl
+      bookDigitalUrl,
+      bookEfaksimiliUrl
     );
 
     const created = await getBookByIdOrCode(result.insertId);
@@ -134,7 +169,26 @@ export const createBook = async (req: Request, res: Response) => {
 export const updateBook = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { code, title, author, category, rack_location, shelfLocation, status, borrower, cover_image, coverImage, image, imageUrl, synopsis, year, digital_url, digitalUrl } = req.body;
+    const {
+      code,
+      title,
+      author,
+      category,
+      rack_location,
+      shelfLocation,
+      status,
+      borrower,
+      cover_image,
+      coverImage,
+      image,
+      imageUrl,
+      synopsis,
+      year,
+      digital_url,
+      digitalUrl,
+      efaksimili_url,
+      efaksimiliUrl,
+    } = req.body;
 
     const existing = await getBookByIdOrCode(id);
     if (!existing || existing.length === 0) {
@@ -144,7 +198,20 @@ export const updateBook = async (req: Request, res: Response) => {
     const current: any = existing[0];
     const targetId = current.id;
     const coverValue = cover_image !== undefined ? cover_image : (coverImage !== undefined ? coverImage : (image !== undefined ? image : (imageUrl !== undefined ? imageUrl : current.cover_image)));
-    const digitalUrlValue = digital_url !== undefined ? digital_url : (digitalUrl !== undefined ? digitalUrl : current.digital_url);
+
+    // Tentukan URL E-Faksimili: prioritas file baru yang diunggah > nilai eksplisit di body > nilai lama
+    let finalEfaksimiliUrl: string | null = current.efaksimili_url || current.digital_url || null;
+    if (req.file) {
+      finalEfaksimiliUrl = getPublicEfaksimiliUrl(req, req.file.filename);
+    } else if (efaksimili_url !== undefined) {
+      finalEfaksimiliUrl = efaksimili_url;
+    } else if (efaksimiliUrl !== undefined) {
+      finalEfaksimiliUrl = efaksimiliUrl;
+    } else if (digital_url !== undefined) {
+      finalEfaksimiliUrl = digital_url;
+    } else if (digitalUrl !== undefined) {
+      finalEfaksimiliUrl = digitalUrl;
+    }
 
     let nextStatus = current.status;
     let nextBorrower = current.borrower;
@@ -172,7 +239,8 @@ export const updateBook = async (req: Request, res: Response) => {
       coverValue,
       synopsis !== undefined ? synopsis : current.synopsis,
       year !== undefined ? year : current.year,
-      digitalUrlValue,
+      finalEfaksimiliUrl,
+      finalEfaksimiliUrl,
       targetId
     );
 
@@ -182,6 +250,46 @@ export const updateBook = async (req: Request, res: Response) => {
   } catch (err) {
     console.error('[updateBook]', err);
     res.status(500).json({ message: 'Gagal memperbarui buku.' });
+  }
+};
+
+// POST /api/books/upload-efaksimili — Endpoint khusus upload PDF E-Faksimili
+export const uploadEfaksimiliBook = async (req: Request, res: Response) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: 'File PDF E-Faksimili wajib diunggah pada field file/efaksimili/pdf.' });
+    }
+
+    const publicUrl = getPublicEfaksimiliUrl(req, req.file.filename);
+    const targetId = req.body.id || req.body.book_id || req.body.bookId || req.body.code || req.query.id;
+
+    let updatedBook = null;
+    if (targetId) {
+      await updateBookEfaksimili(publicUrl, targetId);
+      const rows = await getBookByIdOrCode(targetId);
+      if (rows && rows.length > 0) {
+        updatedBook = normalizeBook(rows[0]);
+      }
+    }
+
+    res.status(200).json({
+      status: 'success',
+      message: 'File PDF E-Faksimili berhasil diunggah.',
+      efaksimili_url: publicUrl,
+      efaksimiliUrl: publicUrl,
+      digital_url: publicUrl,
+      digitalUrl: publicUrl,
+      file: {
+        filename: req.file.filename,
+        originalname: req.file.originalname,
+        size: req.file.size,
+        mimetype: req.file.mimetype,
+      },
+      data: updatedBook || { efaksimili_url: publicUrl, digital_url: publicUrl },
+    });
+  } catch (err: any) {
+    console.error('[uploadEfaksimiliBook]', err);
+    res.status(500).json({ message: 'Gagal mengunggah file PDF E-Faksimili.' });
   }
 };
 

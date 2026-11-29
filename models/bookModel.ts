@@ -13,6 +13,7 @@ export interface Book {
   synopsis?: string | null;
   year?: string | null;
   digital_url?: string | null;
+  efaksimili_url?: string | null;
 }
 
 export const getBooksQuery = async (query: string, params: any[]) => {
@@ -39,10 +40,14 @@ export const createBook = async (
   coverImage: string,
   synopsis: string,
   year: string,
-  digitalUrl: string | null
+  digitalUrl: string | null,
+  efaksimiliUrl: string | null = null
 ) => {
+  const finalDigital = digitalUrl || efaksimiliUrl || null;
+  const finalEfaksimili = efaksimiliUrl || digitalUrl || null;
+
   const [result] = await pool.execute(
-    'INSERT INTO books (code, title, author, category, rack_location, status, borrower, cover_image, synopsis, year, digital_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO books (code, title, author, category, rack_location, status, borrower, cover_image, synopsis, year, digital_url, efaksimili_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     [
       code,
       title,
@@ -54,7 +59,8 @@ export const createBook = async (
       coverImage,
       synopsis,
       year,
-      digitalUrl,
+      finalDigital,
+      finalEfaksimili,
     ]
   );
   return result as any;
@@ -72,10 +78,14 @@ export const updateBook = async (
   synopsis: string,
   year: string,
   digitalUrlValue: string | null,
+  efaksimiliUrlValue: string | null,
   targetId: any
 ) => {
+  const finalDigital = digitalUrlValue !== undefined ? digitalUrlValue : (efaksimiliUrlValue !== undefined ? efaksimiliUrlValue : null);
+  const finalEfaksimili = efaksimiliUrlValue !== undefined ? efaksimiliUrlValue : (digitalUrlValue !== undefined ? digitalUrlValue : null);
+
   const [result] = await pool.execute(
-    'UPDATE books SET code = ?, title = ?, author = ?, category = ?, rack_location = ?, status = ?, borrower = ?, cover_image = ?, synopsis = ?, year = ?, digital_url = ? WHERE id = ?',
+    'UPDATE books SET code = ?, title = ?, author = ?, category = ?, rack_location = ?, status = ?, borrower = ?, cover_image = ?, synopsis = ?, year = ?, digital_url = ?, efaksimili_url = ? WHERE id = ?',
     [
       code,
       title,
@@ -87,9 +97,18 @@ export const updateBook = async (
       coverValue,
       synopsis,
       year,
-      digitalUrlValue,
+      finalDigital,
+      finalEfaksimili,
       targetId,
     ]
+  );
+  return result as any;
+};
+
+export const updateBookEfaksimili = async (url: string, idOrCode: any) => {
+  const [result] = await pool.execute(
+    'UPDATE books SET efaksimili_url = ?, digital_url = ? WHERE id = ? OR code = ?',
+    [url, url, idOrCode, idOrCode]
   );
   return result as any;
 };

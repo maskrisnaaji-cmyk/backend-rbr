@@ -43,6 +43,7 @@ interface ApplyCouponParams {
   subtotal: number;
   userId?: number | string;
   customerEmail?: string;
+  transactionCategory?: 'agenda' | 'kedai';
 }
 
 interface ApplyCouponResult {
@@ -57,6 +58,7 @@ export const applyCouponDiscount = async ({
   subtotal,
   userId,
   customerEmail,
+  transactionCategory,
 }: ApplyCouponParams): Promise<ApplyCouponResult> => {
   if (!couponCode || !String(couponCode).trim()) {
     return { valid: true, discountAmount: 0 };
@@ -83,6 +85,29 @@ export const applyCouponDiscount = async ({
       message: `Kupon promo "${cleanCode}" sudah tidak aktif atau kedaluwarsa.`,
       discountAmount: 0,
     };
+  }
+
+  // Periksa kecocokan kategori kupon (maroon/agenda vs amber/kedai)
+  if (transactionCategory) {
+    const theme = String(coupon.theme || 'maroon').toLowerCase();
+    const isKedaiCoupon = theme === 'amber' || theme === 'kedai';
+    const isAgendaCoupon = theme === 'maroon' || theme === 'agenda';
+
+    if (transactionCategory === 'agenda' && isKedaiCoupon) {
+      return {
+        valid: false,
+        message: 'Kupon ini hanya berlaku untuk transaksi Kedai Kopi.',
+        discountAmount: 0,
+      };
+    }
+
+    if (transactionCategory === 'kedai' && isAgendaCoupon) {
+      return {
+        valid: false,
+        message: 'Kupon ini hanya berlaku untuk pembayaran Tiket Agenda.',
+        discountAmount: 0,
+      };
+    }
   }
 
   // Periksa target member ('verified' vs 'all')
@@ -218,6 +243,7 @@ export const createCharge = async (req: Request, res: Response) => {
         subtotal: amount,
         userId: user_id,
         customerEmail: customer_email,
+        transactionCategory: 'agenda',
       });
 
       if (!discountResult.valid) {
@@ -686,6 +712,7 @@ export const createTransaction = async (req: Request, res: Response) => {
         subtotal,
         userId: user_id,
         customerEmail: customer_email,
+        transactionCategory: 'kedai',
       });
 
       if (!discountResult.valid) {

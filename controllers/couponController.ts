@@ -9,11 +9,27 @@ import {
 
 export async function getAllCoupons(req: Request, res: Response) {
   try {
-    const requestedCategory = String(req.query.category || '').trim().toLowerCase();
-    if (requestedCategory && !['all', 'kedai', 'agenda'].includes(requestedCategory)) {
-      return res.status(400).json({ message: 'Kategori kupon harus KEDAI, AGENDA, atau ALL.' });
+    const rows = await getAllCouponsModel();
+    const rawCategory = String(req.query.category || req.query.type || '').trim().toLowerCase();
+
+    if (rawCategory === 'agenda' || rawCategory === 'maroon') {
+      const filtered = (rows as any[]).filter((row) => {
+        const isActive = row.is_active === 1 || row.is_active === true || row.status === 'Aktif';
+        const theme = String(row.theme || 'maroon').toLowerCase();
+        return isActive && (theme === 'maroon' || theme === 'agenda');
+      });
+      return res.json(filtered);
     }
-    const rows = await getAllCouponsModel(requestedCategory === 'all' ? undefined : requestedCategory || undefined);
+
+    if (rawCategory === 'kedai' || rawCategory === 'amber') {
+      const filtered = (rows as any[]).filter((row) => {
+        const isActive = row.is_active === 1 || row.is_active === true || row.status === 'Aktif';
+        const theme = String(row.theme || 'maroon').toLowerCase();
+        return isActive && (theme === 'amber' || theme === 'kedai');
+      });
+      return res.json(filtered);
+    }
+
     res.json(rows);
   } catch (err) {
     console.error('[getAllCoupons]', err);

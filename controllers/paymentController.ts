@@ -78,7 +78,7 @@ export const applyCouponDiscount = async ({
   const coupon: any = coupons[0];
 
   const applicableTo = String(coupon.applicable_to || 'all').toLowerCase();
-  const normalizedOrderType = String(orderType || '').toLowerCase() === 'ticket' ? 'agenda' : 'kedai';
+  const normalizedOrderType = transactionCategory === 'agenda' ? 'agenda' : 'kedai';
   if (applicableTo !== 'all' && applicableTo !== normalizedOrderType) {
     return {
       valid: false,

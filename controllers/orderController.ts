@@ -11,6 +11,17 @@ import {
 import { createUserNotification } from '../models/notificationModel';
 import { AuthRequest, extractUserId } from '../middleware/authMiddleware';
 
+const CASH_PAYMENT_METHODS = [
+  'cash',
+  'kasir',
+  'tunai',
+  'bayar di kasir',
+  'pay_at_cashier',
+];
+
+const isCashPaymentMethod = (value: unknown) =>
+  CASH_PAYMENT_METHODS.includes(String(value || '').trim().toLowerCase());
+
 // ─── Helper: Auto-expire order kedai yang sudah melewati 30 menit ─────────────
 export async function autoExpireKedaiOrders() {
   try {
@@ -21,6 +32,7 @@ export async function autoExpireKedaiOrders() {
           status = 'batal',
           updated_at = NOW()
       WHERE payment_status = 'UNPAID'
+        AND LOWER(COALESCE(payment_method, '')) NOT IN ('cash', 'kasir', 'tunai', 'bayar di kasir', 'pay_at_cashier')
         AND (
           (expired_at IS NOT NULL AND expired_at < NOW())
           OR (expired_at IS NULL AND created_at < NOW() - INTERVAL 30 MINUTE)
@@ -108,7 +120,8 @@ export function formatOrderRow(row: any) {
     : (createdAt ? new Date(createdAt.getTime() + 30 * 60 * 1000) : null);
 
   const isPaid = (row.payment_status || 'UNPAID').toUpperCase() === 'PAID';
-  const isExpired = !isPaid && expiredAt ? now.getTime() > expiredAt.getTime() : false;
+  const isCash = isCashPaymentMethod(row.payment_method);
+  const isExpired = !isPaid && !isCash && expiredAt ? now.getTime() > expiredAt.getTime() : false;
   const remainingSeconds = !isPaid && expiredAt && !isExpired
     ? Math.max(0, Math.floor((expiredAt.getTime() - now.getTime()) / 1000))
     : 0;
@@ -151,7 +164,8 @@ export function formatOrderRow(row: any) {
 /**
  * GET /api/kedai/orders & /api/orders
  * Mengambil antrean pesanan untuk Admin Kedai Kopi.
- * ATURAN: Filter agar HANYA mengembalikan order dengan payment_status = 'PAID'.
+ * Pesanan cash/tunai tetap ditampilkan walaupun masih UNPAID agar kasir
+ * dapat mengonfirmasi pelunasannya dari antrean admin.
  */
 export const getAllOrders = async (req: Request, res: Response) => {
   try {
@@ -163,14 +177,17 @@ export const getAllOrders = async (req: Request, res: Response) => {
     const conditions: string[] = [];
     const params: any[] = [];
 
-    // Filter ketat antrean pesanan: HANYA yang payment_status = 'PAID'
+    // Tab default menampilkan order lunas + order tunai yang menunggu
+    // konfirmasi kasir. Query payment_status eksplisit tetap dihormati.
     if (all === 'true') {
       if (payment_status) {
         conditions.push('payment_status = ?');
         params.push(payment_status.toUpperCase());
       }
     } else {
-      conditions.push("payment_status = 'PAID'");
+      conditions.push(
+        "(payment_status = 'PAID' OR LOWER(COALESCE(payment_method, '')) IN ('cash', 'tunai', 'bayar di kasir', 'kasir', 'pay_at_cashier'))"
+      );
     }
 
     if (status && status !== 'semua') {
@@ -220,6 +237,78 @@ export const getOrderById = async (req: Request, res: Response) => {
   } catch (err) {
     console.error('[getOrderById]', err);
     res.status(500).json({ success: false, message: 'Gagal mengambil detail pesanan.' });
+  }
+};
+
+/**
+ * GET /api/kedai/orders/:orderCode/check-status
+ * Cek status transaksi langsung ke Midtrans agar tidak bergantung pada webhook.
+ */
+export const checkOrderPaymentStatus = async (req: Request, res: Response) => {
+  const orderCode = String(req.params.orderCode || '').trim();
+  if (!orderCode) {
+    return res.status(400).json({ success: false, message: 'Order code wajib diisi.' });
+  }
+
+  try {
+    const existing = await getOrderByIdOrCode(orderCode);
+    if (!existing || existing.length === 0) {
+      return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
+    }
+
+    const serverKey = process.env.MIDTRANS_SERVER_KEY ||
+      'SB-Mid-server-cNRPfg50s3Xc.ZQuesNEDHdv';
+    const encodedAuth = Buffer.from(`${serverKey}:`).toString('base64');
+    const isProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true';
+    const midtransOrigin = isProduction
+      ? 'https://api.midtrans.com'
+      : 'https://api.sandbox.midtrans.com';
+    const statusResponse = await fetch(
+      `${midtransOrigin}/v2/${encodeURIComponent(orderCode)}/status`,
+      { headers: { Authorization: `Basic ${encodedAuth}`, Accept: 'application/json' } }
+    );
+
+    if (!statusResponse.ok) {
+      const body = await statusResponse.text();
+      return res.status(statusResponse.status === 404 ? 200 : 502).json({
+        success: statusResponse.status === 404,
+        payment_status: String(existing[0].payment_status || 'UNPAID').toUpperCase(),
+        transaction_status: statusResponse.status === 404 ? 'pending' : undefined,
+        message: statusResponse.status === 404
+          ? 'Transaksi belum ditemukan di Midtrans.'
+          : `Gagal mengecek status Midtrans: ${body}`,
+        data: formatOrderRow(existing[0]),
+      });
+    }
+
+    const midtransStatus: any = await statusResponse.json();
+    const transactionStatus = String(midtransStatus.transaction_status || '').toLowerCase();
+    const isPaid = transactionStatus === 'settlement' || transactionStatus === 'capture';
+
+    if (isPaid) {
+      const targetId = (existing[0] as any).id;
+      await payOrderById(targetId);
+      try {
+        await pool.execute(
+          "UPDATE transactions SET status = 'paid', transaction_status = ?, updated_at = NOW() WHERE order_id IN (?, ?)",
+          [transactionStatus === 'capture' ? 'capture' : 'settlement', targetId, orderCode]
+        );
+      } catch (_) {}
+    }
+
+    const updated = await getOrderByIdOrCode(orderCode);
+    return res.json({
+      success: true,
+      payment_status: String(updated[0].payment_status || 'UNPAID').toUpperCase(),
+      transaction_status: transactionStatus || 'pending',
+      data: formatOrderRow(updated[0]),
+    });
+  } catch (err: any) {
+    console.error('[checkOrderPaymentStatus]', err);
+    return res.status(502).json({
+      success: false,
+      message: 'Gagal mengecek status pembayaran Midtrans.',
+    });
   }
 };
 
@@ -275,7 +364,9 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
     const serverCreatedAt = new Date();
     const serverExpiredAt = new Date(serverCreatedAt.getTime() + 30 * 60 * 1000);
     const rawPt = (req.body.payment_type || '').toLowerCase();
-    const paymentMethod = req.body.payment_method || (rawPt === 'qris' ? 'qris' : (['bank_transfer', 'va', 'echannel', 'permata'].includes(rawPt) ? 'va' : 'kasir'));
+    const rawPaymentMethod = String(req.body.payment_method || '').trim().toLowerCase();
+    const paymentMethod = rawPaymentMethod ||
+      (rawPt === 'qris' ? 'qris' : (['bank_transfer', 'va', 'echannel', 'permata'].includes(rawPt) ? 'va' : 'kasir'));
 
     await insertOrUpdateOrder(
       rowId,
@@ -329,7 +420,7 @@ export const payOrder = async (req: AuthRequest, res: Response) => {
     try {
       const orderCode = orderRow.order_code || targetId;
       await pool.execute(
-        "UPDATE transactions SET status = 'paid', transaction_status = 'settlement', updated_at = NOW() WHERE order_id = ? OR order_id = ?",
+        "UPDATE transactions SET status = 'paid', transaction_status = 'settlement', updated_at = NOW() WHERE order_id IN (?, ?)",
         [targetId, orderCode]
       );
     } catch (_) {}
@@ -355,6 +446,7 @@ export const payOrder = async (req: AuthRequest, res: Response) => {
     res.json({
       success: true,
       message: 'Pesanan berhasil dilunasi. Status diubah menjadi Disiapkan.',
+      payment_status: 'PAID',
       data: formatOrderRow(updated[0]),
     });
   } catch (err) {

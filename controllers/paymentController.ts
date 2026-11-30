@@ -889,7 +889,7 @@ export const checkStatus = async (req: Request, res: Response) => {
     }
 
     // 3. Evaluasi kedaluwarsa 30 menit jika transaksi belum dibayar
-    if (!isPaid) {
+    if (!isPaid && !isCashTx) {
       if (isPastExpiry || txStatus === 'expire' || tx?.transaction_status === 'expire') {
         isExpired = true;
         txStatus = 'expire';
@@ -1149,7 +1149,8 @@ export const handleNotification = async (req: Request, res: Response) => {
                  order_status = 'Batal (Kedaluwarsa)',
                  status = 'batal',
                  updated_at = NOW()
-             WHERE (id = ? OR order_code = ?) AND payment_status = 'UNPAID'`,
+             WHERE (id = ? OR order_code = ?) AND payment_status = 'UNPAID'
+               AND LOWER(COALESCE(payment_method, '')) NOT IN ('cash', 'kasir', 'tunai', 'bayar di kasir', 'pay_at_cashier')`,
             [orderId, orderId]
           );
         } catch (_) {}

@@ -6,6 +6,10 @@ const router = express.Router();
 // GET /api/kedai/orders & /api/orders — Ambil semua antrean pesanan (hanya PAID)
 router.get('/', orderController.getAllOrders);
 
+// GET /api/kedai/orders/:orderCode/check-status — Cek status Midtrans
+// Harus didefinisikan sebelum route /:id.
+router.get('/:orderCode/check-status', orderController.checkOrderPaymentStatus);
+
 // GET /api/kedai/orders/:id & /api/orders/:id — Ambil satu pesanan
 router.get('/:id', orderController.getOrderById);
 

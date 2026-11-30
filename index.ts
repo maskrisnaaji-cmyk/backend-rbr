@@ -31,6 +31,7 @@ import userRoutes from './routes/userRoutes';
 import dashboardRoutes from './routes/dashboardRoutes';
 import presaleRoutes from './routes/presaleRoutes';
 import tableRoutes from './routes/tableRoutes';
+import { initDb } from './init_db';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -165,9 +166,16 @@ app.use((err: any, req: any, res: Response, _next: NextFunction) => {
 // START SERVER
 // ════════════════════════════════════════════════════════════════
 if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`🚀 Server berjalan di http://localhost:${PORT}`);
-  });
+  initDb()
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`🚀 Server berjalan di http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('❌ Gagal inisialisasi DB sebelum server berjalan:', err);
+      process.exit(1);
+    });
 }
 
 export default app;

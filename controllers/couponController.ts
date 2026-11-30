@@ -4,15 +4,51 @@ import {
   createCoupon as createCouponModel,
   getCouponById,
   deleteCoupon as deleteCouponModel,
+  updateCoupon as updateCouponModel,
 } from '../models/couponModel';
 
 export async function getAllCoupons(req: Request, res: Response) {
   try {
-    const rows = await getAllCouponsModel();
+    const requestedCategory = String(req.query.category || '').trim().toLowerCase();
+    if (requestedCategory && !['all', 'kedai', 'agenda'].includes(requestedCategory)) {
+      return res.status(400).json({ message: 'Kategori kupon harus KEDAI, AGENDA, atau ALL.' });
+    }
+    const rows = await getAllCouponsModel(requestedCategory === 'all' ? undefined : requestedCategory || undefined);
     res.json(rows);
   } catch (err) {
     console.error('[getAllCoupons]', err);
     res.status(500).json({ message: 'Gagal mengambil data kupon.' });
+  }
+}
+
+export async function updateCoupon(req: Request, res: Response) {
+  try {
+    const { code, desc, description: rawDesc, discount_type, discount_value, target_member, applicable_to, theme } = req.body;
+    const normalizedCode = String(code || '').trim().toUpperCase();
+    const finalDesc = String(desc || rawDesc || '').trim();
+    const applicableTo = String(applicable_to || '').trim().toUpperCase();
+    if (!normalizedCode || !finalDesc || !['ALL', 'KEDAI', 'AGENDA'].includes(applicableTo)) {
+      return res.status(400).json({ message: 'Kode, deskripsi, dan peruntukan kupon wajib diisi.' });
+    }
+    const active = req.body.is_active !== undefined ? (req.body.is_active ? 1 : 0) : 1;
+    const result = await updateCouponModel(req.params.id, {
+      code: normalizedCode,
+      desc: finalDesc,
+      discountType: String(discount_type || 'percent').toLowerCase(),
+      discountValue: Number(discount_value) || 0,
+      targetMember: target_member === 'verified' ? 'verified' : 'all',
+      applicableTo,
+      isActive: active,
+      status: active ? 'Aktif' : 'Nonaktif',
+      theme: theme || 'maroon',
+    });
+    if (!result.affectedRows) return res.status(404).json({ message: 'Kupon tidak ditemukan.' });
+    const rows = await getCouponById(req.params.id);
+    res.json(rows[0]);
+  } catch (err: any) {
+    if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ message: 'Kode kupon sudah digunakan.' });
+    console.error('[updateCoupon]', err);
+    res.status(500).json({ message: 'Gagal mengubah kupon.' });
   }
 }
 
@@ -25,6 +61,7 @@ export async function createCoupon(req: Request, res: Response) {
       discount_type,
       discount_value,
       target_member,
+      applicable_to,
       is_active,
       status,
       theme,
@@ -57,6 +94,10 @@ export async function createCoupon(req: Request, res: Response) {
     }
 
     const target = target_member === 'verified' ? 'verified' : 'all';
+    const requestedApplicableTo = String(applicable_to || '').trim().toUpperCase();
+    const applicableTo = ['ALL', 'KEDAI', 'AGENDA'].includes(requestedApplicableTo)
+      ? requestedApplicableTo
+      : 'ALL';
     const active = is_active !== undefined ? (is_active ? 1 : 0) : (status === 'Nonaktif' ? 0 : 1);
     const statusVal = active ? 'Aktif' : 'Nonaktif';
     const themeVal = theme || (dType === 'fixed' ? 'amber' : 'maroon');
@@ -67,6 +108,7 @@ export async function createCoupon(req: Request, res: Response) {
       dType,
       dVal,
       target,
+      applicableTo,
       active,
       statusVal,
       themeVal
@@ -96,4 +138,4 @@ export async function deleteCoupon(req: Request, res: Response) {
   }
 }
 
-module.exports = { getAllCoupons, createCoupon, deleteCoupon };
+module.exports = { getAllCoupons, createCoupon, updateCoupon, deleteCoupon };

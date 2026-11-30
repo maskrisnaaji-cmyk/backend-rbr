@@ -43,6 +43,7 @@ interface ApplyCouponParams {
   subtotal: number;
   userId?: number | string;
   customerEmail?: string;
+  orderType?: string;
 }
 
 interface ApplyCouponResult {
@@ -57,6 +58,7 @@ export const applyCouponDiscount = async ({
   subtotal,
   userId,
   customerEmail,
+  orderType,
 }: ApplyCouponParams): Promise<ApplyCouponResult> => {
   if (!couponCode || !String(couponCode).trim()) {
     return { valid: true, discountAmount: 0 };
@@ -74,6 +76,16 @@ export const applyCouponDiscount = async ({
   }
 
   const coupon: any = coupons[0];
+
+  const applicableTo = String(coupon.applicable_to || 'all').toLowerCase();
+  const normalizedOrderType = String(orderType || '').toLowerCase() === 'ticket' ? 'agenda' : 'kedai';
+  if (applicableTo !== 'all' && applicableTo !== normalizedOrderType) {
+    return {
+      valid: false,
+      message: `Kupon promo "${cleanCode}" hanya berlaku untuk transaksi ${applicableTo === 'agenda' ? 'agenda' : 'kedai kopi'}.`,
+      discountAmount: 0,
+    };
+  }
 
   // Periksa apakah kupon aktif
   const isActive = coupon.is_active === 1 || coupon.is_active === true || coupon.status === 'Aktif';
@@ -218,6 +230,7 @@ export const createCharge = async (req: Request, res: Response) => {
         subtotal: amount,
         userId: user_id,
         customerEmail: customer_email,
+        orderType: order_type || (event_id ? 'ticket' : 'kedai'),
       });
 
       if (!discountResult.valid) {
@@ -686,6 +699,7 @@ export const createTransaction = async (req: Request, res: Response) => {
         subtotal,
         userId: user_id,
         customerEmail: customer_email,
+        orderType: order_type || (event_id ? 'ticket' : 'kedai'),
       });
 
       if (!discountResult.valid) {

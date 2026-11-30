@@ -4,7 +4,7 @@ dotenv.config();
 
 /**
  * Helper idempotent untuk menambahkan kolom ke tabel hanya jika kolom belum ada.
- * Menggunakan INFORMATION_SCHEMA.COLUMNS untuk menghindari error ER_DUP_FIELDNAME.
+ * Menggunakan SHOW COLUMNS agar kompatibel dengan MySQL versi lama.
  */
 export async function ensureColumn(
   conn: mysql.Connection | mysql.Pool,
@@ -14,12 +14,8 @@ export async function ensureColumn(
 ): Promise<void> {
   try {
     const [rows]: any = await conn.query(
-      `SELECT COLUMN_NAME 
-       FROM INFORMATION_SCHEMA.COLUMNS 
-       WHERE TABLE_SCHEMA = DATABASE() 
-         AND TABLE_NAME = ? 
-         AND COLUMN_NAME = ?`,
-      [tableName, columnName]
+      `SHOW COLUMNS FROM \`${tableName}\` LIKE ?`,
+      [columnName]
     );
 
     if (!rows || rows.length === 0) {
@@ -36,7 +32,7 @@ export async function ensureColumn(
   }
 }
 
-async function initDb() {
+export async function initDb() {
   console.log('🔄 Memulai inisialisasi skema database Rumah Budaya Ratna...');
 
   const dbHost = process.env.DB_HOST || 'localhost';
@@ -113,6 +109,7 @@ async function initDb() {
       discount_type VARCHAR(20) NOT NULL DEFAULT 'percent',
       discount_value INT NOT NULL DEFAULT 0,
       target_member VARCHAR(20) NOT NULL DEFAULT 'all',
+      applicable_to VARCHAR(50) NOT NULL DEFAULT 'ALL',
       is_active TINYINT(1) NOT NULL DEFAULT 1,
       status VARCHAR(30) NOT NULL DEFAULT 'Aktif',
       theme VARCHAR(20) NOT NULL DEFAULT 'maroon',
@@ -124,9 +121,12 @@ async function initDb() {
   await ensureColumn(connection, 'coupons', 'discount_type', "VARCHAR(20) NOT NULL DEFAULT 'percent'");
   await ensureColumn(connection, 'coupons', 'discount_value', 'INT NOT NULL DEFAULT 0');
   await ensureColumn(connection, 'coupons', 'target_member', "VARCHAR(20) NOT NULL DEFAULT 'all'");
+  await ensureColumn(connection, 'coupons', 'applicable_to', "VARCHAR(50) NOT NULL DEFAULT 'ALL'");
   await ensureColumn(connection, 'coupons', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
   await ensureColumn(connection, 'coupons', 'status', "VARCHAR(30) NOT NULL DEFAULT 'Aktif'");
   await ensureColumn(connection, 'coupons', 'theme', "VARCHAR(20) NOT NULL DEFAULT 'maroon'");
+  await connection.query("UPDATE coupons SET applicable_to = 'AGENDA' WHERE code = 'BUDAYAKU20' AND LOWER(applicable_to) = 'all'");
+  await connection.query("UPDATE coupons SET applicable_to = 'KEDAI' WHERE code = 'KOPIKULTUR' AND LOWER(applicable_to) = 'all'");
   await connection.query(
     "UPDATE coupons SET `desc` = description WHERE (`desc` IS NULL OR `desc` = '') AND description IS NOT NULL"
   );
@@ -470,9 +470,9 @@ async function initDb() {
   if (couponCount[0].count === 0) {
     console.log('🌱 Seeding initial coupons...');
     await connection.query(`
-      INSERT INTO coupons (code, \`desc\`, description, discount_type, discount_value, target_member, is_active, status, theme) VALUES
-      ('BUDAYAKU20', 'Diskon 20% untuk Tiket Event Budaya', 'Diskon 20% untuk Tiket Event Budaya', 'percent', 20, 'all', 1, 'Aktif', 'maroon'),
-      ('KOPIKULTUR', 'Potongan Rp 10.000 untuk transaksi Kedai', 'Potongan Rp 10.000 untuk transaksi Kedai', 'fixed', 10000, 'all', 1, 'Aktif', 'amber')
+      INSERT INTO coupons (code, \`desc\`, description, discount_type, discount_value, target_member, applicable_to, is_active, status, theme) VALUES
+      ('BUDAYAKU20', 'Diskon 20% untuk Tiket Event Budaya', 'Diskon 20% untuk Tiket Event Budaya', 'percent', 20, 'all', 'AGENDA', 1, 'Aktif', 'maroon'),
+      ('KOPIKULTUR', 'Potongan Rp 10.000 untuk transaksi Kedai', 'Potongan Rp 10.000 untuk transaksi Kedai', 'fixed', 10000, 'all', 'KEDAI', 1, 'Aktif', 'amber')
     `);
   }
 
@@ -618,7 +618,9 @@ async function initDb() {
   console.log('✅ Inisialisasi DB selesai dengan sukses!');
 }
 
-initDb().catch((err) => {
-  console.error('❌ Gagal inisialisasi DB:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  initDb().catch((err) => {
+    console.error('❌ Gagal inisialisasi DB:', err);
+    process.exit(1);
+  });
+}

@@ -10,6 +10,7 @@ import {
 } from '../models/orderModel';
 import { createUserNotification } from '../models/notificationModel';
 import { AuthRequest, extractUserId } from '../middleware/authMiddleware';
+import { normalizeTableNumber, releaseTableIfNoActiveOrders, syncTableForOrder } from '../models/tableModel';
 
 const CASH_PAYMENT_METHODS = [
   'cash',
@@ -335,7 +336,7 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
     const rawCode = order_code || id || `RBR-${Math.floor(1000 + Math.random() * 9000)}`;
     const formattedCode = rawCode.startsWith('#') ? rawCode.substring(1) : rawCode;
     const rowId = formattedCode.startsWith('RBR-') ? formattedCode : `RBR-${formattedCode}`;
-    const tableNum = table_number || table || 'Meja 01';
+    const tableNum = normalizeTableNumber(table_number || table || 'Meja 01');
 
     const normalizedItems = normalizeItems(items);
     const itemsJsonStr = JSON.stringify(normalizedItems);
@@ -382,6 +383,7 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
       serverExpiredAt,
       userId
     );
+    await syncTableForOrder(tableNum);
 
     const created = await getOrderByIdOrCode(rowId);
     res.status(201).json({
@@ -500,6 +502,9 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
     const userId: number | null = orderRow.user_id || null;
 
     await updateOrderStatusById(targetOrderStatus, targetStatus, targetId);
+    if (targetOrderStatus === 'Selesai') {
+      await releaseTableIfNoActiveOrders(orderRow.table_number);
+    }
 
     // Kirim notifikasi ke user pemesan sesuai status baru
     let notifTitle = 'Update Status Pesanan';
@@ -558,11 +563,14 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
 export const deleteOrder = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const existing = await getOrderByIdOrCode(id);
     const result = await deleteOrderByIdOrCode(id);
 
     if (result.affectedRows === 0) {
       return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
     }
+
+    if (existing[0]?.table_number) await releaseTableIfNoActiveOrders(existing[0].table_number);
 
     res.json({ success: true, message: 'Pesanan berhasil dihapus.' });
   } catch (err) {

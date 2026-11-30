@@ -383,6 +383,27 @@ async function initDb() {
   await ensureColumn(connection, 'orders', 'user_id', 'INT NULL');
   await connection.query("UPDATE orders SET order_code = id WHERE order_code IS NULL OR order_code = ''");
 
+  // ─── TABEL 9B: KEDAI_TABLES (Konfigurasi Meja Kedai Kopi) ───────────────────
+  await connection.query(`
+    CREATE TABLE IF NOT EXISTS kedai_tables (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      table_number VARCHAR(50) NOT NULL UNIQUE,
+      capacity INT NOT NULL DEFAULT 2,
+      status ENUM('AVAILABLE', 'OCCUPIED') NOT NULL DEFAULT 'AVAILABLE',
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  `);
+  const [tableCountRows] = await connection.query('SELECT COUNT(*) AS count FROM kedai_tables');
+  if (Number((tableCountRows as any[])[0]?.count || 0) === 0) {
+    await connection.query(
+      `INSERT INTO kedai_tables (table_number, capacity, status) VALUES
+       ('Meja 01', 2, 'AVAILABLE'), ('Meja 02', 2, 'AVAILABLE'),
+       ('Meja 03', 2, 'AVAILABLE'), ('Meja 04', 2, 'AVAILABLE'),
+       ('Meja 05', 2, 'AVAILABLE'), ('Meja 06', 2, 'AVAILABLE'),
+       ('Meja 07', 2, 'AVAILABLE'), ('Meja 08', 2, 'AVAILABLE')`,
+    );
+  }
+
   // ─── TABEL 10: AI_INSIGHTS (Riwayat Tanya-Jawab Chatbot AI Budaya) ────────────
   await connection.query(`
     CREATE TABLE IF NOT EXISTS ai_insights (

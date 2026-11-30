@@ -30,6 +30,7 @@ import couponRoutes from './routes/couponRoutes';
 import userRoutes from './routes/userRoutes';
 import dashboardRoutes from './routes/dashboardRoutes';
 import presaleRoutes from './routes/presaleRoutes';
+import tableRoutes from './routes/tableRoutes';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -108,6 +109,7 @@ app.get('/', (_req: Request, res: Response) => {
 app.use('/api/auth',        authLimiter, authRoutes);
 app.use('/api/menus',       menuRoutes);
 app.use('/api/kedai/menus', menuRoutes);
+app.use('/api/kedai/tables', tableRoutes);
 app.use('/api/events',      eventRoutes);
 app.use('/api/books',       bookRoutes);
 app.use('/api/search',      searchRoutes);

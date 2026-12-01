@@ -403,27 +403,49 @@ export const bookEvent = async (req: Request, res: Response) => {
 
     await conn.beginTransaction();
 
-    // 1. Kunci & dapatkan tier aktif saat ini secara berurutan
-    const tierResult = await lockAndGetActiveTier(conn, id);
+    // 1. Kunci baris event & hitung total terjual dari ticket_transactions berstatus lunas
+    const [evRows]: any = await conn.execute(
+      'SELECT id, quota, price, booked_count, sold, title FROM events WHERE id = ? FOR UPDATE',
+      [id]
+    );
 
-    if (tierResult.allSoldOut || !tierResult.activeTier) {
+    if (!evRows || evRows.length === 0) {
+      await conn.rollback();
+      return res.status(404).json({ message: 'Event tidak ditemukan.' });
+    }
+
+    const evRow = evRows[0];
+    const [soldRows]: any = await conn.execute(
+      `SELECT COALESCE(SUM(quantity), 0) AS total_sold
+       FROM ticket_transactions
+       WHERE event_id = ?
+         AND LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas')`,
+      [id]
+    );
+    const totalSold = Math.max(0, Math.round(Number(soldRows?.[0]?.total_sold) || 0));
+    const calc = calculateEventTiers(evRow, totalSold);
+
+    if (calc.is_sold_out || !calc.active_tier) {
       await conn.rollback();
       return res.status(400).json({
-        message: 'Semua tiket presale dan reguler untuk acara ini sudah habis (Sold Out).',
+        message: 'Tiket untuk kategori ini atau acara ini sudah habis.',
         all_soldout: true,
+        is_sold_out: true,
       });
     }
 
-    const activeTier = tierResult.activeTier;
+    const activeTier = calc.active_tier;
 
-    // 2. Validasi jumlah beli terhadap sisa kuota tier yang sedang aktif
-    if (qty > activeTier.remaining) {
+    // 2. Validasi jumlah beli terhadap sisa kuota tier yang sedang aktif / remaining_quota
+    if (qty > activeTier.remaining || qty > calc.remaining_quota) {
       await conn.rollback();
       return res.status(400).json({
-        message: `Jumlah tiket yang dipesan (${qty}) melebihi sisa kuota tier aktif "${activeTier.tier_name}" (sisa: ${activeTier.remaining}).`,
+        message: 'Tiket untuk kategori ini atau acara ini sudah habis.',
         remaining_tickets: activeTier.remaining,
+        remaining_quota: calc.remaining_quota,
         active_tier: activeTier.tier_name,
         all_soldout: false,
+        is_sold_out: false,
       });
     }
 
@@ -431,52 +453,83 @@ export const bookEvent = async (req: Request, res: Response) => {
     const lockedUnitPrice = activeTier.price;
     const lockedTotalAmount = lockedUnitPrice * qty;
 
-    // 4. Potong kuota tier terkait
-    await conn.execute(
-      'UPDATE event_presale_tiers SET sold = sold + ? WHERE id = ?',
-      [qty, activeTier.id]
-    );
-
-    // 5. Update kuota event total
-    const [evRows]: any = await conn.execute(
-      'SELECT quota, booked_count, sold, title FROM events WHERE id = ? FOR UPDATE',
-      [id]
-    );
+    // 4. Update kuota event total
     let newBooked = qty;
     let newStatus = 'Tiket Tersedia';
-    let evTitle = 'Event';
-    if (evRows && evRows.length > 0) {
-      evTitle = evRows[0].title || 'Event';
-      const evQuota = Number(evRows[0].quota) || 0;
-      newBooked = Number(evRows[0].booked_count ?? evRows[0].sold ?? 0) + qty;
-      newStatus = evQuota > 0 && newBooked >= evQuota ? 'Tiket Penuh' : 'Tiket Tersedia';
-      await conn.execute(
-        'UPDATE events SET booked_count = ?, sold = ?, status = ? WHERE id = ?',
-        [newBooked, newBooked, newStatus, id]
-      );
-    }
+    let evTitle = evRow.title || 'Event';
+    const evQuota = Number(evRow.quota) || 0;
+    newBooked = totalSold + qty;
+    newStatus = evQuota > 0 && newBooked >= evQuota ? 'Tiket Penuh' : 'Tiket Tersedia';
+    await conn.execute(
+      'UPDATE events SET booked_count = ?, sold = ?, status = ? WHERE id = ?',
+      [newBooked, newBooked, newStatus, id]
+    );
 
-    // 6. Catat ke ticket_transactions dengan mengunci tier_id & tier_name
+    // 5. Catat ke ticket_transactions dengan mengunci tier_name (cegah duplikasi per order_id / 30 detik terakhir)
     let transactionId = null;
     const cleanOrderId = order_id || `RBR-EVT-${Date.now()}`;
-    const [ttResult]: any = await conn.execute(
-      `INSERT INTO ticket_transactions
-        (event_id, customer_name, customer_email, quantity, amount, order_id, payment_method, status, tier_id, tier_name)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        customer_name || '',
-        customer_email || '',
-        qty,
-        lockedTotalAmount,
-        cleanOrderId,
-        payment_method || 'Kasir',
-        payment_method === 'Midtrans' ? 'Menunggu Pembayaran' : 'Lunas',
-        activeTier.id,
-        activeTier.tier_name,
-      ]
-    );
-    transactionId = ttResult.insertId;
+    const cleanEmail = customer_email || '';
+    const nextStatus = payment_method === 'Midtrans' ? 'Menunggu Pembayaran' : 'Lunas';
+
+    let existingTx: any[] = [];
+    if (cleanEmail) {
+      const [rows]: any = await conn.execute(
+        `SELECT id, status FROM ticket_transactions
+         WHERE order_id = ?
+            OR (customer_email = ? AND event_id = ? AND status IN ('Menunggu Pembayaran', 'Lunas', 'pending', 'paid') AND created_at >= NOW() - INTERVAL 30 SECOND)
+         ORDER BY id DESC LIMIT 1`,
+        [cleanOrderId, cleanEmail, id]
+      );
+      existingTx = rows || [];
+    } else {
+      const [rows]: any = await conn.execute(
+        'SELECT id, status FROM ticket_transactions WHERE order_id = ? LIMIT 1',
+        [cleanOrderId]
+      );
+      existingTx = rows || [];
+    }
+
+    if (existingTx.length > 0) {
+      const existingRow = existingTx[0];
+      const finalStatus = existingRow.status === 'Lunas' || existingRow.status === 'paid' ? existingRow.status : nextStatus;
+      await conn.execute(
+        `UPDATE ticket_transactions
+         SET customer_name = ?, customer_email = ?, quantity = ?, amount = ?, order_id = ?, payment_method = ?, status = ?, tier_id = ?, tier_name = ?
+         WHERE id = ?`,
+        [
+          customer_name || '',
+          cleanEmail,
+          qty,
+          lockedTotalAmount,
+          cleanOrderId,
+          payment_method || 'Kasir',
+          finalStatus,
+          null,
+          activeTier.tier_name,
+          existingRow.id,
+        ]
+      );
+      transactionId = existingRow.id;
+    } else {
+      const [ttResult]: any = await conn.execute(
+        `INSERT INTO ticket_transactions
+          (event_id, customer_name, customer_email, quantity, amount, order_id, payment_method, status, tier_id, tier_name)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          customer_name || '',
+          cleanEmail,
+          qty,
+          lockedTotalAmount,
+          cleanOrderId,
+          payment_method || 'Kasir',
+          nextStatus,
+          null,
+          activeTier.tier_name,
+        ]
+      );
+      transactionId = ttResult.insertId;
+    }
 
     await conn.commit();
 
@@ -490,7 +543,6 @@ export const bookEvent = async (req: Request, res: Response) => {
       booked_count: newBooked,
       remaining_tickets: Math.max(0, activeTier.remaining - qty),
       active_tier: {
-        id: activeTier.id,
         tier_name: activeTier.tier_name,
         price: lockedUnitPrice,
         remaining: Math.max(0, activeTier.remaining - qty),
@@ -561,39 +613,166 @@ export const deleteEvent = async (req: Request, res: Response) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Helper: calculateEventTiers — hitung kuota berjenjang (Presale 1 -> Presale 2 -> Reguler)
+// ─────────────────────────────────────────────────────────────────────────────
+export interface CalculatedTier {
+  tier_name: string;
+  name: string;
+  tier_order: number;
+  quota: number;
+  sold: number;
+  remaining: number;
+  available_quota: number;
+  price: number;
+  is_active: boolean;
+  is_sold_out: boolean;
+}
+
+export interface CalculatedEventTiersResult {
+  tiers: CalculatedTier[];
+  active_tier: CalculatedTier | null;
+  total_sold: number;
+  remaining_quota: number;
+  is_sold_out: boolean;
+}
+
+export function calculateEventTiers(event: any, totalSoldInput: number): CalculatedEventTiersResult {
+  const totalQuota = Math.max(0, Number(event?.quota) || 0);
+  const basePrice = Math.max(0, Number(event?.price) || 0);
+  const totalSold = Math.max(0, Number(totalSoldInput) || 0);
+
+  let qP1 = 0;
+  let qP2 = 0;
+  let qReg = 0;
+
+  if (totalQuota === 1) {
+    qP1 = 1;
+    qP2 = 0;
+    qReg = 0;
+  } else if (totalQuota === 2) {
+    qP1 = 1;
+    qP2 = 1;
+    qReg = 0;
+  } else if (totalQuota >= 3) {
+    qP1 = Math.max(1, Math.floor(totalQuota * 0.25));
+    qP2 = Math.max(1, Math.floor(totalQuota * 0.35));
+    qReg = Math.max(1, totalQuota - qP1 - qP2);
+    if (qP1 + qP2 + qReg > totalQuota) {
+      qP2 = Math.max(0, totalQuota - qP1 - qReg);
+    }
+  }
+
+  const soldP1 = Math.min(totalSold, qP1);
+  const remP1 = qP1 - soldP1;
+
+  const soldP2 = Math.min(Math.max(0, totalSold - qP1), qP2);
+  const remP2 = qP2 - soldP2;
+
+  const soldReg = Math.min(Math.max(0, totalSold - qP1 - qP2), qReg);
+  const remReg = qReg - soldReg;
+
+  const rawTiers: Omit<CalculatedTier, 'is_active'>[] = [
+    {
+      tier_name: 'Presale 1',
+      name: 'Presale 1',
+      tier_order: 1,
+      quota: qP1,
+      sold: soldP1,
+      remaining: remP1,
+      available_quota: remP1,
+      price: Math.round(basePrice * 0.7),
+      is_sold_out: remP1 <= 0,
+    },
+    {
+      tier_name: 'Presale 2',
+      name: 'Presale 2',
+      tier_order: 2,
+      quota: qP2,
+      sold: soldP2,
+      remaining: remP2,
+      available_quota: remP2,
+      price: Math.round(basePrice * 0.85),
+      is_sold_out: remP2 <= 0,
+    },
+    {
+      tier_name: 'Reguler',
+      name: 'Reguler',
+      tier_order: 3,
+      quota: qReg,
+      sold: soldReg,
+      remaining: remReg,
+      available_quota: remReg,
+      price: basePrice,
+      is_sold_out: remReg <= 0,
+    },
+  ];
+
+  const activeRaw = rawTiers.find((t) => t.remaining > 0) || null;
+  const tiers: CalculatedTier[] = rawTiers.map((t) => ({
+    ...t,
+    is_active: activeRaw ? t.name === activeRaw.name : false,
+  }));
+  const activeTier = tiers.find((t) => t.is_active) || null;
+
+  return {
+    tiers,
+    active_tier: activeTier,
+    total_sold: totalSold,
+    remaining_quota: Math.max(0, totalQuota - totalSold),
+    is_sold_out: activeTier === null,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Helper: enrichEventWithPresaleInfo — tambah info presale tier aktif ke row event
 // ─────────────────────────────────────────────────────────────────────────────
 export async function enrichEventWithPresaleInfo(event: any): Promise<any> {
   try {
-    const tierResult = await getEventTiersWithActive(pool, event.id, {
-      defaultPrice: event.price,
-      defaultQuota: event.quota,
-    });
+    const [soldRows]: any = await pool.query(
+      `SELECT COALESCE(SUM(quantity), 0) AS total_sold
+       FROM ticket_transactions
+       WHERE event_id = ?
+         AND LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas')`,
+      [event.id]
+    );
+    const totalSold = Math.max(0, Math.round(Number(soldRows?.[0]?.total_sold) || 0));
+    const calc = calculateEventTiers(event, totalSold);
+    const activeTier = calc.active_tier;
 
     return {
       ...event,
-      price: tierResult.activePrice,
-      remaining_tickets: tierResult.activeRemaining,
-      status: tierResult.allSoldOut ? 'Tiket Penuh' : 'Tiket Tersedia',
-      is_available: !tierResult.allSoldOut,
-      all_soldout: tierResult.allSoldOut,
-      active_tier: tierResult.activeTier,
-      active_price: tierResult.activePrice,
-      active_quota: tierResult.activeQuota,
-      active_remaining: tierResult.activeRemaining,
-      current_tier_name: tierResult.currentTierName,
-      presale_tiers: tierResult.allTiers,
+      price: activeTier ? activeTier.price : Number(event.price) || 0,
+      remaining_tickets: calc.remaining_quota,
+      status: calc.remaining_quota <= 0 ? 'Tiket Penuh' : 'Tersedia',
+      is_available: !calc.is_sold_out,
+      all_soldout: calc.is_sold_out,
+      is_sold_out: calc.is_sold_out,
+      tiers: calc.tiers,
+      active_tier: activeTier,
+      total_sold: calc.total_sold,
+      remaining_quota: calc.remaining_quota,
+      active_price: activeTier ? activeTier.price : Number(event.price) || 0,
+      active_quota: activeTier ? activeTier.quota : 0,
+      active_remaining: activeTier ? activeTier.remaining : 0,
+      current_tier_name: activeTier ? activeTier.tier_name : null,
+      presale_tiers: calc.tiers,
     };
   } catch (err: any) {
+    const calc = calculateEventTiers(event, 0);
     return {
       ...event,
-      all_soldout: false,
-      active_tier: null,
-      active_price: event.price || 0,
-      active_quota: event.quota || 0,
-      active_remaining: event.remaining_tickets || 0,
-      current_tier_name: null,
-      presale_tiers: [],
+      status: calc.remaining_quota <= 0 ? 'Tiket Penuh' : 'Tersedia',
+      all_soldout: calc.is_sold_out,
+      is_sold_out: calc.is_sold_out,
+      tiers: calc.tiers,
+      active_tier: calc.active_tier,
+      total_sold: 0,
+      remaining_quota: calc.remaining_quota,
+      active_price: calc.active_tier ? calc.active_tier.price : Number(event.price) || 0,
+      active_quota: calc.active_tier ? calc.active_tier.quota : 0,
+      active_remaining: calc.active_tier ? calc.active_tier.remaining : 0,
+      current_tier_name: calc.active_tier ? calc.active_tier.tier_name : null,
+      presale_tiers: calc.tiers,
     };
   }
 }
@@ -696,9 +875,11 @@ export const approveEvent = async (req: Request, res: Response) => {
       [id]
     );
 
+    const enriched = updated[0] ? await enrichEventWithPresaleInfo(formatEventRow(updated[0])) : null;
+
     res.json({
       message: `Event "${existing[0].title}" berhasil disetujui.`,
-      data: updated[0] ? formatEventRow(updated[0]) : null,
+      data: enriched,
     });
   } catch (err) {
     console.error('[approveEvent]', err);

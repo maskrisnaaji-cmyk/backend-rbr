@@ -14,6 +14,7 @@ import { getCouponByCode } from '../models/couponModel';
 import { getUserById, getUserByEmail } from '../models/userModel';
 import { createUserNotification } from '../models/notificationModel';
 import { getEventTiersWithActive, refundTierQuota } from '../models/presaleModel';
+import { calculateEventTiers } from './eventController';
 
 const midtransClient = require('midtrans-client');
 
@@ -209,9 +210,29 @@ export const createCharge = async (req: Request, res: Response) => {
         ? items.reduce((sum: number, it: any) => sum + Math.max(1, Number(it.quantity || it.qty || 1)), 0)
         : Math.max(1, Number(req.body.quantity || 1));
 
-      // Ambil tier aktif secara berurutan (Presale 1 -> Presale 2 -> Reguler)
-      const tierResult = await getEventTiersWithActive(pool, evId);
-      if (tierResult.allSoldOut || !tierResult.activeTier) {
+      // Ambil tier aktif secara dinamis (Presale 1 -> Presale 2 -> Reguler) sama dengan GET /api/events
+      const [evRows]: any = await pool.query(
+        'SELECT id, quota, price, booked_count, sold, title FROM events WHERE id = ? LIMIT 1',
+        [evId]
+      );
+      if (!evRows || evRows.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: 'Acara tidak ditemukan.',
+        });
+      }
+
+      const [soldRows]: any = await pool.query(
+        `SELECT COALESCE(SUM(quantity), 0) AS total_sold
+         FROM ticket_transactions
+         WHERE event_id = ?
+           AND LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas')`,
+        [evId]
+      );
+      const totalSold = Math.max(0, Math.round(Number(soldRows?.[0]?.total_sold) || 0));
+      const tierState = calculateEventTiers(evRows[0], totalSold);
+
+      if (tierState.is_sold_out || !tierState.active_tier) {
         return res.status(400).json({
           success: false,
           message: 'Semua tiket presale dan reguler untuk acara ini sudah habis (Sold Out).',
@@ -219,17 +240,30 @@ export const createCharge = async (req: Request, res: Response) => {
         });
       }
 
-      const activeTier = tierResult.activeTier;
+      const activeTier = tierState.active_tier;
       if (ticketQty > activeTier.remaining) {
         return res.status(400).json({
           success: false,
-          message: `Jumlah tiket yang dipesan (${ticketQty}) melebihi sisa kuota tier aktif "${activeTier.tier_name}" (sisa: ${activeTier.remaining}).`,
+          message: `Jumlah tiket yang dipesan (${ticketQty}) melebihi sisa kuota tier aktif "${activeTier.name}" (sisa: ${activeTier.remaining}).`,
           remaining: activeTier.remaining,
-          active_tier: activeTier.tier_name,
+          active_tier: activeTier.name,
         });
       }
 
-      activeTierInfo = activeTier;
+      // Sinkronkan kolom status & available_quota lama di tabel events
+      try {
+        await pool.query(
+          "UPDATE events SET status = 'Tersedia', available_quota = ? WHERE id = ?",
+          [tierState.remaining_quota, evId]
+        );
+      } catch (_) {}
+
+      activeTierInfo = {
+        id: null,
+        tier_name: activeTier.name,
+        price: activeTier.price,
+        remaining: activeTier.remaining,
+      };
       // Backend WAJIB mengunci harga dari tier aktif saat checkout
       baseAmount = activeTier.price * ticketQty;
     }
@@ -385,7 +419,30 @@ export const createCharge = async (req: Request, res: Response) => {
       },
     };
 
-    if (Array.isArray(items) && items.length > 0) {
+    if (activeTierInfo) {
+      chargeParameter.item_details = [
+        {
+          id: `TICKET-${event_id || req.body.eventId}`.substring(0, 50),
+          price: Math.round(activeTierInfo.price),
+          quantity: ticketQty,
+          name: `Tiket ${activeTierInfo.tier_name}`.substring(0, 50),
+        },
+      ];
+
+      if (discountAmount > 0) {
+        chargeParameter.item_details.push({
+          id: 'DISCOUNT',
+          name: `Diskon Kupon ${appliedCoupon?.code || code}`.substring(0, 50),
+          price: -Math.round(discountAmount),
+          quantity: 1,
+        });
+      }
+
+      chargeParameter.transaction_details.gross_amount = chargeParameter.item_details.reduce(
+        (sum: number, item: any) => sum + item.price * item.quantity,
+        0
+      );
+    } else if (Array.isArray(items) && items.length > 0) {
       chargeParameter.item_details = items.map((item: any, idx: number) => ({
         id: String(item.id || idx + 1).substring(0, 50),
         price: Math.round(Number(item.price || item.harga || amount)),
@@ -522,7 +579,7 @@ export const createCharge = async (req: Request, res: Response) => {
     if (order_type === 'ticket' || event_id) {
       try {
         const evId = event_id || req.body.eventId;
-        await createTicketTransaction(
+        const ttResult = await createTicketTransaction(
           evId || 0,
           customer_name || '',
           customer_email || '',
@@ -535,15 +592,12 @@ export const createCharge = async (req: Request, res: Response) => {
           activeTierInfo?.tier_name || null
         );
 
-        // Potong kuota tier aktif dan event segera saat order tiket dibuat
-        if (activeTierInfo?.id && evId) {
+        // Potong kuota tier aktif saat order tiket dibuat (hanya jika baris baru)
+        // events.sold tidak ditambah manual; ticket_transactions berstatus lunas menjadi single source of truth
+        if (!ttResult?.alreadyExists && activeTierInfo?.id && evId) {
           await pool.query(
             'UPDATE event_presale_tiers SET sold = sold + ? WHERE id = ?',
             [ticketQty, activeTierInfo.id]
-          );
-          await pool.query(
-            'UPDATE events SET booked_count = booked_count + ?, sold = sold + ? WHERE id = ?',
-            [ticketQty, ticketQty, evId]
           );
         }
       } catch (ttErr: any) {
@@ -794,7 +848,7 @@ export const createTransaction = async (req: Request, res: Response) => {
     if (order_type === 'ticket' || event_id) {
       try {
         const evId = event_id || req.body.eventId;
-        await createTicketTransaction(
+        const ttResult = await createTicketTransaction(
           evId || 0,
           customer_name || '',
           customer_email || '',
@@ -807,14 +861,10 @@ export const createTransaction = async (req: Request, res: Response) => {
           activeTierInfo?.tier_name || null
         );
 
-        if (activeTierInfo?.id && evId) {
+        if (!ttResult?.alreadyExists && activeTierInfo?.id && evId) {
           await pool.query(
             'UPDATE event_presale_tiers SET sold = sold + ? WHERE id = ?',
             [ticketQty, activeTierInfo.id]
-          );
-          await pool.query(
-            'UPDATE events SET booked_count = booked_count + ?, sold = sold + ? WHERE id = ?',
-            [ticketQty, ticketQty, evId]
           );
         }
       } catch (ttErr: any) {
@@ -1139,6 +1189,20 @@ export const handleNotification = async (req: Request, res: Response) => {
     }
 
     if (orderId) {
+      // Idempotency check: jika transaksi sudah lunas, langsung return sukses tanpa update/insert ulang
+      const existingTxRows = await getTransactionByOrderId(orderId);
+      const existingTx: any = existingTxRows[0] || null;
+      const existingTtRows = await getTicketTransactionByOrderId(orderId);
+      const existingTt: any = existingTtRows[0] || null;
+
+      const isTxAlreadyPaid = existingTx && ['paid', 'settlement', 'capture'].includes(String(existingTx.status || '').toLowerCase()) ||
+        (existingTx && ['settlement', 'capture'].includes(String(existingTx.transaction_status || '').toLowerCase()));
+      const isTtAlreadyPaid = existingTt && ['paid', 'settlement', 'capture', 'lunas'].includes(String(existingTt.status || '').toLowerCase());
+
+      if (isTxAlreadyPaid || isTtAlreadyPaid) {
+        return res.status(200).json({ status: 'ok', message: 'Transaksi sudah lunas (idempotent).' });
+      }
+
       await updateTransactionStatus(orderStatus, txStatus, statusResponse, orderId);
 
       // Sinkronkan status pesanan kedai

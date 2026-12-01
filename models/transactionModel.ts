@@ -149,6 +149,47 @@ export const createTicketTransaction = async (
   tierId?: number | null,
   tierName?: string | null
 ) => {
+  let existing: any[] = [];
+  if (orderId && customerEmail) {
+    const [rows]: any = await pool.execute(
+      `SELECT id, status FROM ticket_transactions
+       WHERE order_id = ?
+          OR (customer_email = ? AND event_id = ? AND status IN ('Menunggu Pembayaran', 'Lunas', 'pending', 'paid') AND created_at >= NOW() - INTERVAL 30 SECOND)
+       ORDER BY id DESC LIMIT 1`,
+      [orderId, customerEmail, eventId]
+    );
+    existing = rows || [];
+  } else if (orderId) {
+    const [rows]: any = await pool.execute(
+      'SELECT id, status FROM ticket_transactions WHERE order_id = ? LIMIT 1',
+      [orderId]
+    );
+    existing = rows || [];
+  }
+
+  if (existing.length > 0) {
+    const existingRow = existing[0];
+    const nextStatus = existingRow.status === 'Lunas' || existingRow.status === 'paid' ? existingRow.status : status;
+    await pool.execute(
+      `UPDATE ticket_transactions
+       SET customer_name = ?, customer_email = ?, quantity = ?, amount = ?, status = ?, order_id = ?, payment_method = ?, tier_id = ?, tier_name = ?
+       WHERE id = ?`,
+      [
+        customerName,
+        customerEmail,
+        quantity,
+        amount,
+        nextStatus,
+        orderId,
+        paymentMethod,
+        tierId || null,
+        tierName || null,
+        existingRow.id,
+      ]
+    );
+    return { affectedRows: 1, insertId: existingRow.id, alreadyExists: true };
+  }
+
   const [result] = await pool.execute(
     `INSERT INTO ticket_transactions
       (event_id, customer_name, customer_email, quantity, amount, status, order_id, payment_method, tier_id, tier_name)

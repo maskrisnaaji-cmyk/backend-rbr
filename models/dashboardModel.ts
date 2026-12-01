@@ -177,21 +177,28 @@ export async function getDashboardKPIs(): Promise<DashboardKPIs> {
     growthPercentage = 100;
   }
 
-  // B. Tiket Terjual (total booked_count + event aktif kuota belum penuh)
+  // B. Tiket Terjual (SUM(quantity) dari ticket_transactions berstatus lunas + event aktif kuota belum penuh)
   let totalTicketsSold = 0;
   let activeEventsCount = 0;
 
   try {
+    const [ttRows]: any = await pool.query(`
+      SELECT COALESCE(SUM(quantity), 0) AS total_sold
+      FROM ticket_transactions
+      WHERE LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas', 'success')
+    `);
+    if (ttRows && ttRows.length > 0) {
+      totalTicketsSold = Math.round(Number(ttRows[0].total_sold) || 0);
+    }
+
     const [eventRows]: any = await pool.query(`
       SELECT 
-        COALESCE(SUM(COALESCE(booked_count, sold, 0)), 0) AS total_sold,
         COUNT(CASE WHEN (quota = 0 OR COALESCE(booked_count, sold, 0) < quota)
           AND LOWER(COALESCE(status, '')) NOT IN ('selesai', 'dibatalkan', 'tiket penuh', 'penuh')
           THEN 1 END) AS active_events
       FROM events
     `);
     if (eventRows && eventRows.length > 0) {
-      totalTicketsSold = Math.round(Number(eventRows[0].total_sold) || 0);
       activeEventsCount = Math.round(Number(eventRows[0].active_events) || 0);
     }
   } catch (err: any) {

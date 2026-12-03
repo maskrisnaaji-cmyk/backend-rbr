@@ -1,8 +1,8 @@
-'use strict';
+import { Request, Response } from 'express';
+import { RowDataPacket, ResultSetHeader } from 'mysql2';
+import pool from '../config/db';
 
-const pool = require('../config/db');
-
-const toItems = (items) => {
+const toItems = (items: any): any[] => {
   if (Array.isArray(items)) return items;
   if (typeof items !== 'string' || !items.trim()) return [];
   try {
@@ -13,11 +13,12 @@ const toItems = (items) => {
   }
 };
 
-const itemsSummary = (items) => toItems(items)
-  .map((item) => `${Number(item.quantity || item.qty || 1)}x ${item.name || item.title || 'Pesanan'}`)
-  .join(', ');
+const itemsSummary = (items: any): string =>
+  toItems(items)
+    .map((item) => `${Number(item.quantity || item.qty || 1)}x ${item.name || item.title || 'Pesanan'}`)
+    .join(', ');
 
-const mapOrder = (row) => ({
+const mapOrder = (row: RowDataPacket) => ({
   ...row,
   order_code: row.order_code || row.id,
   total_price: Number(row.total_price || 0),
@@ -30,22 +31,28 @@ const mapOrder = (row) => ({
 /**
  * Helper: simpan notifikasi ke DB (tidak fatal jika gagal)
  */
-const saveNotification = async (userId, orderId, title, message, orderStatus) => {
+const saveNotification = async (
+  userId: any,
+  orderId: string,
+  title: string,
+  message: string,
+  orderStatus: string
+) => {
   try {
     await pool.execute(
       `INSERT INTO notifications (user_id, order_id, title, message, type, order_status, is_read)
        VALUES (?, ?, ?, ?, 'order', ?, 0)`,
       [userId || null, orderId, title, message, orderStatus]
     );
-  } catch (err) {
+  } catch (err: any) {
     console.warn('[kedai:saveNotification] warning:', err.message);
   }
 };
 
 /** GET /api/kedai/orders */
-const getOrders = async (_req, res) => {
+export const getOrders = async (_req: Request, res: Response) => {
   try {
-    const [rows] = await pool.query('SELECT * FROM orders ORDER BY created_at DESC, id DESC');
+    const [rows] = await pool.query<RowDataPacket[]>('SELECT * FROM orders ORDER BY created_at DESC, id DESC');
     res.json({ success: true, data: rows.map(mapOrder) });
   } catch (err) {
     console.error('[kedai:getOrders]', err);
@@ -54,11 +61,11 @@ const getOrders = async (_req, res) => {
 };
 
 /** POST /api/kedai/orders */
-const createOrder = async (req, res) => {
+export const createOrder = async (req: Request, res: Response) => {
   try {
     const { order_code, table_number, items, total_price, user_id } = req.body;
     // Ambil user_id dari JWT atau body
-    const userId = req.user?.id || user_id || null;
+    const userId = (req as any).user?.id || user_id || null;
     const orderCode = String(order_code || `RBR-KEDAI-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '');
     const table = String(table_number || 'Meja 01');
     const orderItems = toItems(items);
@@ -75,8 +82,16 @@ const createOrder = async (req, res) => {
          total_price = VALUES(total_price), items_json = VALUES(items_json),
          items_summary = VALUES(items_summary),
          user_id = COALESCE(user_id, VALUES(user_id))`,
-      [orderCode, table, summary, `Rp ${total.toLocaleString('id-ID')}`, total,
-        JSON.stringify(orderItems), summary, userId]
+      [
+        orderCode,
+        table,
+        summary,
+        `Rp ${total.toLocaleString('id-ID')}`,
+        total,
+        JSON.stringify(orderItems),
+        summary,
+        userId,
+      ]
     );
 
     await saveNotification(
@@ -87,7 +102,7 @@ const createOrder = async (req, res) => {
       'Pesanan Dibuat'
     );
 
-    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [orderCode]);
+    const [rows] = await pool.execute<RowDataPacket[]>('SELECT * FROM orders WHERE id = ?', [orderCode]);
     res.status(201).json({ success: true, message: 'Pesanan kedai berhasil dibuat.', data: mapOrder(rows[0]) });
   } catch (err) {
     console.error('[kedai:createOrder]', err);
@@ -96,7 +111,7 @@ const createOrder = async (req, res) => {
 };
 
 /** PATCH /api/kedai/orders/:id/status */
-const updateStatus = async (req, res) => {
+export const updateStatus = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const statusInput = String(req.body.order_status || req.body.status || '').toLowerCase();
@@ -107,13 +122,14 @@ const updateStatus = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Status pesanan tidak valid.' });
     }
 
-    const [result] = await pool.execute(
-      'UPDATE orders SET status = ?, order_status = ? WHERE id = ?', [statusInput, statusInput, id]
+    const [result] = await pool.execute<ResultSetHeader>(
+      'UPDATE orders SET status = ?, order_status = ? WHERE id = ?',
+      [statusInput, statusInput, id]
     );
     if (!result.affectedRows) return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
 
     // Ambil data order untuk mendapatkan user_id
-    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [id]);
+    const [rows] = await pool.execute<RowDataPacket[]>('SELECT * FROM orders WHERE id = ?', [id]);
     const orderRow = rows[0];
     const userId = orderRow?.user_id || null;
 
@@ -140,7 +156,7 @@ const updateStatus = async (req, res) => {
       notifStatus = 'Selesai';
     }
 
-    await saveNotification(userId, id, notifTitle, notifMessage, notifStatus);
+    await saveNotification(userId, String(id), notifTitle, notifMessage, notifStatus);
 
     res.json({ success: true, data: mapOrder(orderRow) });
   } catch (err) {
@@ -150,11 +166,12 @@ const updateStatus = async (req, res) => {
 };
 
 /** PATCH /api/kedai/orders/:id/pay — dipakai untuk pembayaran tunai atau verifikasi mobile */
-const confirmPayment = async (req, res) => {
+export const confirmPayment = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const [result] = await pool.execute(
-      `UPDATE orders SET payment_status = 'PAID', order_status = 'Disiapkan', status = 'disiapkan' WHERE id = ?`, [id]
+    const [result] = await pool.execute<ResultSetHeader>(
+      `UPDATE orders SET payment_status = 'PAID', order_status = 'Disiapkan', status = 'disiapkan' WHERE id = ?`,
+      [id]
     );
     if (!result.affectedRows) return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
 
@@ -165,13 +182,13 @@ const confirmPayment = async (req, res) => {
       );
     } catch (_) {}
 
-    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ?', [id]);
+    const [rows] = await pool.execute<RowDataPacket[]>('SELECT * FROM orders WHERE id = ?', [id]);
     const orderRow = rows[0];
     const userId = orderRow?.user_id || null;
 
     await saveNotification(
       userId,
-      id,
+      String(id),
       'Pembayaran Berhasil — Pesanan Disiapkan',
       `Pembayaran pesanan ${id} dikonfirmasi. Barista sedang meracik pesanan Anda.`,
       'Sedang Diproses'
@@ -184,9 +201,9 @@ const confirmPayment = async (req, res) => {
   }
 };
 
-const deleteOrder = async (req, res) => {
+export const deleteOrder = async (req: Request, res: Response) => {
   try {
-    const [result] = await pool.execute('DELETE FROM orders WHERE id = ?', [req.params.id]);
+    const [result] = await pool.execute<ResultSetHeader>('DELETE FROM orders WHERE id = ?', [req.params.id]);
     if (!result.affectedRows) return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
     res.json({ success: true, message: 'Pesanan berhasil dihapus.' });
   } catch (err) {
@@ -195,4 +212,4 @@ const deleteOrder = async (req, res) => {
   }
 };
 
-module.exports = { getOrders, createOrder, updateStatus, confirmPayment, deleteOrder };
+export default { getOrders, createOrder, updateStatus, confirmPayment, deleteOrder };

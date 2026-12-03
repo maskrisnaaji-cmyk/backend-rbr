@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
+import type { GoogleGenAI } from '@google/genai' with { 'resolution-mode': 'import' };
 import { createAiInsight, createAuditLog } from '../models/transactionModel';
 
 // ─── Konstanta & Konfigurasi Model ─────────────────────────────────────────
@@ -410,7 +410,8 @@ export const handleChatbotQuery = async (req: Request, res: Response) => {
 
   if (apiKey) {
     try {
-      const ai = new GoogleGenAI({ apiKey });
+      const { GoogleGenAI: GoogleGenAIClass } = await import('@google/genai');
+      const ai = new GoogleGenAIClass({ apiKey });
       const { data, usedModel } = await generateContentCascading(ai, sanitizedQuery);
       aiResponseObj = data;
       responseSource = `gemini_${usedModel}`;

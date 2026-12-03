@@ -1,6 +1,14 @@
 import { Request, Response } from 'express';
 import pool from '../config/db';
 import { createUserNotification } from '../models/notificationModel';
+
+const midtransClient = require('midtrans-client');
+
+const snap = new midtransClient.Snap({
+  isProduction: process.env.MIDTRANS_IS_PRODUCTION === 'true',
+  serverKey: process.env.MIDTRANS_SERVER_KEY || 'SB-Mid-server-cNRPfg50s3Xc.ZQuesNEDHdv',
+  clientKey: process.env.MIDTRANS_CLIENT_KEY || 'SB-Mid-server-cNRPfg50s3Xc.ZQuesNEDHdv',
+});
 import { AuthRequest, extractUserId } from '../middleware/authMiddleware';
 import {
   getAllEvents as getAllEventsModel,
@@ -469,7 +477,37 @@ export const bookEvent = async (req: Request, res: Response) => {
     let transactionId = null;
     const cleanOrderId = order_id || `RBR-EVT-${Date.now()}`;
     const cleanEmail = customer_email || '';
-    const nextStatus = payment_method === 'Midtrans' ? 'Menunggu Pembayaran' : 'Lunas';
+    const rawPm = String(payment_method || '').trim().toLowerCase();
+    const isDigital = !['cash', 'tunai', 'kasir', 'bayar di kasir', 'pay_at_cashier'].includes(rawPm);
+    const nextStatus = isDigital ? 'Menunggu Pembayaran' : 'Lunas';
+    const savedPaymentMethod = isDigital ? 'Midtrans' : (payment_method || 'Kasir');
+
+    let snapToken: string | null = null;
+    let snapUrl: string | null = null;
+    const grossAmountInt = Math.round(Number(lockedTotalAmount));
+    if (isDigital) {
+      if (!Number.isFinite(grossAmountInt) || grossAmountInt <= 0) {
+        await conn.rollback();
+        return res.status(400).json({ message: 'Total pembayaran tidak valid (gross_amount harus > 0).' });
+      }
+      const snapParameter: any = {
+        transaction_details: {
+          order_id: cleanOrderId,
+          gross_amount: grossAmountInt,
+        },
+        customer_details: {
+          first_name: (customer_name && String(customer_name).trim()) || 'Pengunjung RBR',
+          email: (cleanEmail && String(cleanEmail).trim()) || 'customer@rumahbudayaratna.id',
+          phone: '081234567890',
+        },
+        callbacks: {
+          finish: 'https://rumahbudayaratna.id/payment-finish',
+        },
+      };
+      const snapTransaction = await snap.createTransaction(snapParameter);
+      snapToken = snapTransaction?.token || null;
+      snapUrl = snapTransaction?.redirect_url || null;
+    }
 
     let existingTx: any[] = [];
     if (cleanEmail) {
@@ -494,7 +532,7 @@ export const bookEvent = async (req: Request, res: Response) => {
       const finalStatus = existingRow.status === 'Lunas' || existingRow.status === 'paid' ? existingRow.status : nextStatus;
       await conn.execute(
         `UPDATE ticket_transactions
-         SET customer_name = ?, customer_email = ?, quantity = ?, amount = ?, order_id = ?, payment_method = ?, status = ?, tier_id = ?, tier_name = ?
+         SET customer_name = ?, customer_email = ?, quantity = ?, amount = ?, order_id = ?, payment_method = ?, status = ?, tier_id = ?, tier_name = ?, snap_token = ?, redirect_url = ?
          WHERE id = ?`,
         [
           customer_name || '',
@@ -502,10 +540,12 @@ export const bookEvent = async (req: Request, res: Response) => {
           qty,
           lockedTotalAmount,
           cleanOrderId,
-          payment_method || 'Kasir',
+          savedPaymentMethod,
           finalStatus,
           null,
           activeTier.tier_name,
+          snapToken,
+          snapUrl,
           existingRow.id,
         ]
       );
@@ -513,8 +553,8 @@ export const bookEvent = async (req: Request, res: Response) => {
     } else {
       const [ttResult]: any = await conn.execute(
         `INSERT INTO ticket_transactions
-          (event_id, customer_name, customer_email, quantity, amount, order_id, payment_method, status, tier_id, tier_name)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (event_id, customer_name, customer_email, quantity, amount, order_id, payment_method, status, tier_id, tier_name, snap_token, redirect_url)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           customer_name || '',
@@ -522,10 +562,12 @@ export const bookEvent = async (req: Request, res: Response) => {
           qty,
           lockedTotalAmount,
           cleanOrderId,
-          payment_method || 'Kasir',
+          savedPaymentMethod,
           nextStatus,
           null,
           activeTier.tier_name,
+          snapToken,
+          snapUrl,
         ]
       );
       transactionId = ttResult.insertId;
@@ -539,7 +581,16 @@ export const bookEvent = async (req: Request, res: Response) => {
     const enriched = await enrichEventWithPresaleInfo(formatted);
 
     res.status(200).json({
+      success: true,
       message: `Berhasil memesan ${qty} tiket (${activeTier.tier_name}) untuk "${evTitle}".`,
+      data: {
+        transaction_id: transactionId,
+        order_id: cleanOrderId,
+        amount: lockedTotalAmount,
+        snap_token: snapToken,
+        snap_url: snapUrl,
+        redirect_url: snapUrl,
+      },
       booked_count: newBooked,
       remaining_tickets: Math.max(0, activeTier.remaining - qty),
       active_tier: {
@@ -552,6 +603,9 @@ export const bookEvent = async (req: Request, res: Response) => {
       transaction_id: transactionId,
       order_id: cleanOrderId,
       amount: lockedTotalAmount,
+      snap_token: snapToken,
+      snap_url: snapUrl,
+      redirect_url: snapUrl,
       event: enriched,
     });
   } catch (err: any) {

@@ -11,6 +11,7 @@ import {
 import { createUserNotification } from '../models/notificationModel';
 import { AuthRequest, extractUserId } from '../middleware/authMiddleware';
 import { normalizeTableNumber, releaseTableIfNoActiveOrders, syncTableForOrder } from '../models/tableModel';
+import { formatMidtransPaymentMethod } from './paymentController';
 
 const CASH_PAYMENT_METHODS = [
   'cash',
@@ -285,9 +286,20 @@ export const checkOrderPaymentStatus = async (req: Request, res: Response) => {
     const midtransStatus: any = await statusResponse.json();
     const transactionStatus = String(midtransStatus.transaction_status || '').toLowerCase();
     const isPaid = transactionStatus === 'settlement' || transactionStatus === 'capture';
+    const targetId = (existing[0] as any).id;
+
+    let formattedPaymentMethod: string | null = null;
+    if (midtransStatus?.payment_type) {
+      formattedPaymentMethod = formatMidtransPaymentMethod(midtransStatus);
+      try {
+        await pool.execute(
+          'UPDATE orders SET payment_method = ?, updated_at = NOW() WHERE id = ? OR order_code = ?',
+          [formattedPaymentMethod, targetId, orderCode]
+        );
+      } catch (_) {}
+    }
 
     if (isPaid) {
-      const targetId = (existing[0] as any).id;
       await payOrderById(targetId);
       try {
         await pool.execute(
@@ -298,11 +310,13 @@ export const checkOrderPaymentStatus = async (req: Request, res: Response) => {
     }
 
     const updated = await getOrderByIdOrCode(orderCode);
+    const formattedOrder = formatOrderRow(updated[0]);
     return res.json({
       success: true,
       payment_status: String(updated[0].payment_status || 'UNPAID').toUpperCase(),
       transaction_status: transactionStatus || 'pending',
-      data: formatOrderRow(updated[0]),
+      payment_method: formattedOrder.payment_method,
+      data: formattedOrder,
     });
   } catch (err: any) {
     console.error('[checkOrderPaymentStatus]', err);

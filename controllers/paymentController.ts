@@ -818,6 +818,9 @@ export const createTransaction = async (req: Request, res: Response) => {
         phone: (customer_phone && String(customer_phone).trim()) || '081234567890',
       },
       item_details: finalItemDetails,
+      callbacks: {
+        finish: 'https://rumahbudayaratna.id/payment-finish',
+      },
     };
 
     console.log(`[Snap createTransaction] Membuat transaksi Snap untuk order ${cleanOrderId} (gross_amount: ${finalGrossAmount})...`);
@@ -874,19 +877,23 @@ export const createTransaction = async (req: Request, res: Response) => {
 
     return res.status(200).json({
       success: true,
+      status: 'success',
       message: 'Transaksi Snap Midtrans berhasil dibuat.',
       data: {
         order_id: cleanOrderId,
         token: snapTransaction.token,
         snap_token: snapTransaction.token,
+        snap_url: snapTransaction.redirect_url,
         redirect_url: snapTransaction.redirect_url,
         gross_amount: finalGrossAmount,
         subtotal: subtotal,
         discount_amount: discountAmount,
         coupon_code: appliedCoupon ? appliedCoupon.code : null,
       },
+      order_id: cleanOrderId,
       token: snapTransaction.token,
       snap_token: snapTransaction.token,
+      snap_url: snapTransaction.redirect_url,
       redirect_url: snapTransaction.redirect_url,
     });
   } catch (err: any) {
@@ -944,6 +951,7 @@ export const checkStatus = async (req: Request, res: Response) => {
     let isExpired = false;
     let txStatus = isPaid ? 'settlement' : (tx?.transaction_status || (orderRecord?.payment_status === 'EXPIRED' ? 'expire' : 'pending'));
     let statusResponse: any = null;
+    let formattedPaymentMethod: string | null = null;
 
     // 2. Jika belum lunas lokal dan BUKAN metode Bayar di Kasir, cek status ke Midtrans API
     if (!isPaid && !isCashTx) {
@@ -951,6 +959,22 @@ export const checkStatus = async (req: Request, res: Response) => {
         statusResponse = await coreApi.transaction.status(orderId);
         const midtransTxStatus = statusResponse.transaction_status || 'pending';
         const fraudStatus = statusResponse.fraud_status;
+
+        if (statusResponse?.payment_type) {
+          formattedPaymentMethod = formatMidtransPaymentMethod(statusResponse);
+          try {
+            await pool.execute(
+              'UPDATE orders SET payment_method = ?, updated_at = NOW() WHERE id = ? OR order_code = ?',
+              [formattedPaymentMethod, orderId, orderId]
+            );
+            await pool.execute(
+              'UPDATE ticket_transactions SET payment_method = ? WHERE order_id = ?',
+              [formattedPaymentMethod, orderId]
+            );
+          } catch (pmErr: any) {
+            console.warn('[paymentController] Gagal update payment_method di orders/ticket_transactions:', pmErr.message);
+          }
+        }
 
         if (midtransTxStatus === 'settlement' || (midtransTxStatus === 'capture' && fraudStatus === 'accept')) {
           isPaid = true;
@@ -1092,8 +1116,8 @@ export const checkStatus = async (req: Request, res: Response) => {
         is_paid: isPaid,
         is_expired: isExpired,
         order_id: orderId,
-        payment_type: tx ? (tx.payment_type || tx.payment_method) : (isCashTx ? 'cash' : null),
-        payment_method: tx ? tx.payment_method : (isCashTx ? 'Bayar di Kasir' : null),
+        payment_type: statusResponse?.payment_type || (tx ? (tx.payment_type || tx.payment_method) : (isCashTx ? 'cash' : null)),
+        payment_method: formattedPaymentMethod || (tx ? tx.payment_method : (isCashTx ? 'Bayar di Kasir' : (orderRecord?.payment_method || null))),
         gross_amount: tx ? tx.gross_amount : (orderRecord ? orderRecord.total_price : null),
         bank: respBank,
         va_number: respVaNumber,
@@ -1150,6 +1174,51 @@ export const checkStatus = async (req: Request, res: Response) => {
 };
 
 /**
+ * Memetakan respons aktual Midtrans ke format nama metode pembayaran yang rapi.
+ */
+export function formatMidtransPaymentMethod(midtransResponse: any): string {
+  if (!midtransResponse || !midtransResponse.payment_type) {
+    return 'Midtrans';
+  }
+
+  const paymentType = String(midtransResponse.payment_type).toLowerCase().trim();
+
+  if (paymentType === 'bank_transfer') {
+    if (midtransResponse.permata_va_number) {
+      return 'VA Permata';
+    }
+    const vaBank = midtransResponse.va_numbers?.[0]?.bank;
+    if (vaBank) {
+      return `VA ${String(vaBank).toUpperCase().trim()}`;
+    }
+    return 'Virtual Account';
+  }
+
+  if (paymentType === 'echannel') {
+    return 'VA Mandiri';
+  }
+  if (paymentType === 'qris') {
+    return 'QRIS';
+  }
+  if (paymentType === 'gopay') {
+    return 'GoPay';
+  }
+  if (paymentType === 'shopeepay') {
+    return 'ShopeePay';
+  }
+  if (paymentType === 'cstore') {
+    return midtransResponse.store ? String(midtransResponse.store).toUpperCase().trim() : 'Minimarket';
+  }
+
+  // Default fallback: format payment_type secara rapi
+  return paymentType
+    .split('_')
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
+/**
  * POST /api/payment/notification
  * Webhook callback dari Midtrans untuk memperbarui status pesanan menjadi 'paid' secara otomatis saat transaksi sukses.
  * Sekaligus menambah booked_count event sesuai quantity tiket yang dibeli, dan membatalkan pesanan jika kedaluwarsa.
@@ -1204,6 +1273,23 @@ export const handleNotification = async (req: Request, res: Response) => {
       }
 
       await updateTransactionStatus(orderStatus, txStatus, statusResponse, orderId);
+
+      const formattedPaymentMethod = statusResponse?.payment_type
+        ? formatMidtransPaymentMethod(statusResponse)
+        : null;
+
+      if (formattedPaymentMethod) {
+        try {
+          await pool.execute(
+            'UPDATE orders SET payment_method = ?, updated_at = NOW() WHERE id = ? OR order_code = ?',
+            [formattedPaymentMethod, orderId, orderId]
+          );
+          await pool.execute(
+            'UPDATE ticket_transactions SET payment_method = ? WHERE order_id = ?',
+            [formattedPaymentMethod, orderId]
+          );
+        } catch (_) {}
+      }
 
       // Sinkronkan status pesanan kedai
       if (orderStatus === 'paid') {

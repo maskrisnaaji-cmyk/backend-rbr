@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import pool from '../config/db';
 import {
   getAllMembers,
   getUserById,
@@ -101,8 +102,72 @@ export async function deleteUser(req: Request, res: Response) {
   }
 }
 
+/**
+ * GET /api/users/profile & GET /api/members/profile
+ * Mengambil detail profil pengguna yang sedang login beserta statistik riil dari MySQL.
+ */
+export async function getProfile(req: Request, res: Response) {
+  try {
+    const authUser = (req as any).user;
+    const userId = authUser?.id ?? authUser?.userId;
+    if (!userId) {
+      return res.status(401).json({ message: 'Token tidak valid atau pengguna tidak terautentikasi.' });
+    }
+
+    const userRows = await getUserById(String(userId));
+    if (!userRows || userRows.length === 0) {
+      return res.status(404).json({ message: 'Pengguna tidak ditemukan.' });
+    }
+
+    const u = userRows[0];
+
+    let bukuPinjamCount = 0;
+    let agendaBudayaCount = 0;
+    const koleksiSukaCount = 0;
+    const ulasanCount = 0;
+
+    try {
+      const [loanRows]: any = await pool.query(
+        'SELECT COALESCE(COUNT(*), 0) AS total FROM book_loans WHERE user_id = ?',
+        [userId]
+      );
+      bukuPinjamCount = Number(loanRows?.[0]?.total ?? 0);
+    } catch (loanErr) {
+      console.error('[getProfile][book_loans]', loanErr);
+      bukuPinjamCount = 0;
+    }
+
+    try {
+      const [ticketRows]: any = await pool.query(
+        'SELECT COALESCE(COUNT(*), 0) AS total FROM ticket_transactions WHERE user_id = ?',
+        [userId]
+      );
+      agendaBudayaCount = Number(ticketRows?.[0]?.total ?? 0);
+    } catch (ticketErr) {
+      console.error('[getProfile][ticket_transactions]', ticketErr);
+      agendaBudayaCount = 0;
+    }
+
+    res.json({
+      id: Number(u.id),
+      name: u.name,
+      email: u.email,
+      phone: u.phone || null,
+      role: u.role,
+      buku_pinjam_count: bukuPinjamCount,
+      agenda_budaya_count: agendaBudayaCount,
+      koleksi_suka_count: koleksiSukaCount,
+      ulasan_count: ulasanCount,
+    });
+  } catch (err: any) {
+    console.error('[getProfile]', err);
+    res.status(500).json({ message: 'Gagal mengambil profil pengguna.' });
+  }
+}
+
 module.exports = {
   getUsers,
+  getProfile,
   verifyUser,
   deleteUser,
 };

@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import type { GoogleGenAI } from '@google/genai' with { 'resolution-mode': 'import' };
 import { createAiInsight, createAuditLog } from '../models/transactionModel';
+import pool from '../config/db';
 
 // ─── Konstanta & Konfigurasi Model ─────────────────────────────────────────
 
@@ -10,6 +11,7 @@ const MODELS_CASCADE = [PRIMARY_MODEL, FALLBACK_MODEL];
 
 const RETRY_ATTEMPTS = 3; // minimal 3x percobaan
 const RETRY_DELAY_MS = 2000; // jeda minimal 2 detik (2000ms)
+const AI_REQUEST_TIMEOUT_MS = 12000; // timeout eksplisit 12 detik
 
 const MAX_INPUT_LENGTH = 1000; // karakter
 const MODULE_TYPE = 'chatbot_budaya';
@@ -304,6 +306,56 @@ Kirimkan jawaban HANYA dalam format string JSON valid tanpa awalan/akhiran markd
 }
 `.trim();
 
+// ─── Helper: Dynamic Grounding MySQL ───────────────────────────────────────
+
+/**
+ * Mengambil ringkasan singkat data aktif dari tabel `menus`, `events`, dan `books`
+ * di MySQL untuk grounding dinamis pada systemInstruction.
+ * Jika query gagal, mengembalikan string kosong tanpa melempar error.
+ */
+async function getLiveRbrContext(): Promise<string> {
+  try {
+    const [menuRows]: any = await pool.query(
+      "SELECT name, price, category FROM menus WHERE is_available = TRUE AND status != 'Habis' LIMIT 15"
+    );
+    const [eventRows]: any = await pool.query(
+      "SELECT title, date, time, location, price, status FROM events WHERE status_approval = 'approved' AND status != 'Selesai' LIMIT 10"
+    );
+    const [bookRows]: any = await pool.query(
+      "SELECT title, author, category, status FROM books WHERE status = 'TERSEDIA' LIMIT 15"
+    );
+
+    const sections: string[] = [];
+
+    if (Array.isArray(menuRows) && menuRows.length > 0) {
+      const list = menuRows
+        .map((m: any) => `- ${m.name} (${m.category}): Rp ${Number(m.price).toLocaleString('id-ID')}`)
+        .join('\n');
+      sections.push(`[MENU KEDAI AKTIF]\n${list}`);
+    }
+
+    if (Array.isArray(eventRows) && eventRows.length > 0) {
+      const list = eventRows
+        .map((e: any) => `- ${e.title} | ${e.date} ${e.time} @ ${e.location} | Rp ${Number(e.price).toLocaleString('id-ID')} (${e.status})`)
+        .join('\n');
+      sections.push(`[AGENDA BUDAYA AKTIF]\n${list}`);
+    }
+
+    if (Array.isArray(bookRows) && bookRows.length > 0) {
+      const list = bookRows
+        .map((b: any) => `- "${b.title}" oleh ${b.author} (${b.category || 'Sastra'})`)
+        .join('\n');
+      sections.push(`[KOLEKSI BUKU TERSEDIA]\n${list}`);
+    }
+
+    if (sections.length === 0) return '';
+    return `=== DATA LIVE RBR (GUNAKAN SEBAGAI ACUAN AKURAT) ===\n${sections.join('\n\n')}`;
+  } catch (err) {
+    console.warn('[aiController] Gagal mengambil live context MySQL:', err);
+    return '';
+  }
+}
+
 // ─── Helper: Cascading Fallback & Strong Retry Logic ───────────────────────
 
 /**
@@ -314,23 +366,36 @@ Kirimkan jawaban HANYA dalam format string JSON valid tanpa awalan/akhiran markd
  */
 async function generateContentCascading(ai: GoogleGenAI, sanitizedQuery: string) {
   let lastError: any = null;
+  const liveContext = await getLiveRbrContext();
+  const systemInstruction = liveContext ? `${SYSTEM_PROMPT}\n\n${liveContext}` : SYSTEM_PROMPT;
 
   for (let mIdx = 0; mIdx < MODELS_CASCADE.length; mIdx++) {
     const model = MODELS_CASCADE[mIdx];
     console.log(`[aiController] Menghubungi model AI: ${model}...`);
 
     for (let attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++) {
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
       try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: sanitizedQuery,
-          config: {
-            systemInstruction: SYSTEM_PROMPT,
-            temperature: 0.3,
-            topP: 0.85,
-            maxOutputTokens: 1024,
-          },
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error(`Timeout setelah ${AI_REQUEST_TIMEOUT_MS}ms`)),
+            AI_REQUEST_TIMEOUT_MS
+          );
         });
+
+        const response = await Promise.race([
+          ai.models.generateContent({
+            model,
+            contents: sanitizedQuery,
+            config: {
+              systemInstruction,
+              temperature: 0.3,
+              topP: 0.85,
+              maxOutputTokens: 1024,
+            },
+          }),
+          timeoutPromise,
+        ]);
 
         const rawText = response.text ?? '';
         const parsed = parseAiResponse(rawText);
@@ -364,6 +429,8 @@ async function generateContentCascading(ai: GoogleGenAI, sanitizedQuery: string)
         } else {
           console.warn(`[aiController] Model "${model}" telah mencoba ${RETRY_ATTEMPTS}x dan gagal.`);
         }
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
       }
     }
 

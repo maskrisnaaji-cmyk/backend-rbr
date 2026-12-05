@@ -165,9 +165,328 @@ export async function getProfile(req: Request, res: Response) {
   }
 }
 
+/**
+ * GET /api/users/realtime-profile?email=...&userId=...&name=...
+ * Mengambil profil realtime pengguna beserta statistik dan riwayat aktivitasnya.
+ * Mendukung login Email/Password, Register baru, dan Google Sign-In (auto-insert jika belum ada).
+ */
+export async function getRealtimeProfile(req: Request, res: Response) {
+  try {
+    // Perbaikan satu kali untuk akun user@rbr.com yang terlanjur tertimpa/duplikat
+    try {
+      await pool.query(
+        `UPDATE users SET name = 'Ratna Anindita'
+         WHERE LOWER(TRIM(email)) = 'user@rbr.com'
+           AND (name = 'Lynch No Mercy' OR LOWER(TRIM(name)) = 'user' OR TRIM(COALESCE(name, '')) = '')`
+      );
+      const [dupRows]: any = await pool.query(
+        `SELECT id FROM users WHERE LOWER(TRIM(email)) = 'user@rbr.com' ORDER BY id ASC`
+      );
+      if (Array.isArray(dupRows) && dupRows.length > 1) {
+        const primaryId = Number(dupRows[0].id);
+        await pool.query(
+          `DELETE FROM users WHERE LOWER(TRIM(email)) = 'user@rbr.com' AND id != ?`,
+          [primaryId]
+        );
+      }
+    } catch {}
+
+    const rawUserId = req.query.userId ? String(req.query.userId).trim() : '';
+    const rawEmail = req.query.email ? String(req.query.email).trim() : '';
+    const rawName = req.query.name ? String(req.query.name).trim() : '';
+
+    if (!rawUserId && !rawEmail) {
+      return res.status(400).json({ message: 'Parameter email atau userId wajib diisi.' });
+    }
+
+    let userRow: any = null;
+
+    if (rawUserId) {
+      const [rows]: any = await pool.query(
+        'SELECT id, name, email, phone, role FROM users WHERE id = ? LIMIT 1',
+        [rawUserId]
+      );
+      if (rows && rows.length > 0) {
+        userRow = rows[0];
+      }
+    }
+
+    if (!userRow && rawEmail) {
+      const [rows]: any = await pool.query(
+        'SELECT id, name, email, phone FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) ORDER BY id ASC LIMIT 1',
+        [rawEmail]
+      );
+      if (rows && rows.length > 0) {
+        userRow = rows[0];
+      }
+    }
+
+    // Auto-insert user baru jika login via Google mengirim email & name yang belum ada
+    if (!userRow && rawEmail && rawName) {
+      let insertResult: any = null;
+      try {
+        const [result]: any = await pool.query(
+          'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+          [rawName, rawEmail, 'GOOGLE_OAUTH', 'member']
+        );
+        insertResult = result;
+      } catch {
+        // Fallback jika kolom role menggunakan ENUM('admin', 'user')
+        const [result]: any = await pool.query(
+          'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+          [rawName, rawEmail, 'GOOGLE_OAUTH', 'user']
+        );
+        insertResult = result;
+      }
+
+      const newId = insertResult?.insertId;
+      if (newId) {
+        const [newRows]: any = await pool.query(
+          'SELECT id, name, email, phone, role FROM users WHERE id = ? LIMIT 1',
+          [newId]
+        );
+        if (newRows && newRows.length > 0) {
+          userRow = newRows[0];
+        }
+      }
+    }
+
+    if (!userRow) {
+      return res.status(404).json({ message: 'Pengguna tidak ditemukan.' });
+    }
+
+    const userId = Number(userRow.id);
+    const userEmail = String(userRow.email || rawEmail || '');
+    const memberCode = `RBR-${userId}`;
+
+    // 1. Peminjaman buku (book_loans JOIN books)
+    let borrowings: any[] = [];
+    let borrowedCount = 0;
+    try {
+      const [loanRows]: any = await pool.query(
+        `SELECT bl.*, b.id AS book_id, b.cover_image, b.category, b.synopsis, b.year
+         FROM book_loans bl
+         LEFT JOIN books b ON bl.book_code = b.code
+         WHERE bl.member_id = ? OR LOWER(TRIM(bl.member_email)) = LOWER(TRIM(?))
+         ORDER BY bl.created_at DESC`,
+        [userId, userEmail]
+      );
+      borrowings = Array.isArray(loanRows) ? loanRows : [];
+      borrowedCount = borrowings.length;
+    } catch (err) {
+      console.error('[getRealtimeProfile][book_loans]', err);
+    }
+
+    // 2. Buku favorit (tabel opsional)
+    let favorites: any[] = [];
+    let favoriteCount = 0;
+    try {
+      const [favRows]: any = await pool.query(
+        `SELECT f.*, b.title, b.author, b.cover_image, b.category, b.code
+         FROM favorites f
+         LEFT JOIN books b ON f.book_id = b.id
+         WHERE f.user_id = ?
+         ORDER BY f.created_at DESC`,
+        [userId]
+      );
+      favorites = Array.isArray(favRows) ? favRows : [];
+      favoriteCount = favorites.length;
+    } catch (err) {
+      console.error('[getRealtimeProfile][favorites]', err);
+    }
+
+    // 3. Ulasan buku (tabel opsional)
+    let reviews: any[] = [];
+    let reviewCount = 0;
+    let avgRating = 0;
+    let totalLikes = 0;
+    try {
+      const [revRows]: any = await pool.query(
+        `SELECT r.*, b.title, b.author, b.cover_image, b.code
+         FROM reviews r
+         LEFT JOIN books b ON r.book_id = b.id
+         WHERE r.user_id = ?
+         ORDER BY r.created_at DESC`,
+        [userId]
+      );
+      reviews = Array.isArray(revRows) ? revRows : [];
+      reviewCount = reviews.length;
+      if (reviewCount > 0) {
+        const sumRating = reviews.reduce((acc, r) => acc + (Number(r.rating) || 0), 0);
+        avgRating = Number((sumRating / reviewCount).toFixed(2));
+        totalLikes = reviews.reduce((acc, r) => acc + (Number(r.likes_count ?? r.likes ?? 0) || 0), 0);
+      }
+    } catch (err) {
+      console.error('[getRealtimeProfile][reviews]', err);
+    }
+
+    // 4. Pesanan kedai (orders)
+    let orders: any[] = [];
+    try {
+      const [orderRows]: any = await pool.query(
+        `SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC`,
+        [userId]
+      );
+      orders = (Array.isArray(orderRows) ? orderRows : []).map((o: any) => {
+        let parsedItems: any = [];
+        const rawItems = o.items_json || o.items;
+        if (typeof rawItems === 'string') {
+          try {
+            parsedItems = JSON.parse(rawItems);
+          } catch {
+            parsedItems = rawItems;
+          }
+        } else if (rawItems) {
+          parsedItems = rawItems;
+        }
+        return {
+          ...o,
+          items: parsedItems,
+        };
+      });
+    } catch (err) {
+      console.error('[getRealtimeProfile][orders]', err);
+    }
+
+    // 5. Tiket agenda budaya (ticket_transactions JOIN events)
+    let tickets: any[] = [];
+    let eventCount = 0;
+    try {
+      const [ticketRows]: any = await pool.query(
+        `SELECT tt.*, e.title AS event_title, e.date AS event_date, e.time AS event_time,
+                e.location AS event_location, e.image AS event_image, e.category AS event_category,
+                e.description AS event_description
+         FROM ticket_transactions tt
+         LEFT JOIN events e ON tt.event_id = e.id
+         WHERE tt.user_id = ? OR LOWER(TRIM(tt.customer_email)) = LOWER(TRIM(?))
+         ORDER BY tt.created_at DESC`,
+        [userId, userEmail]
+      );
+      tickets = (Array.isArray(ticketRows) ? ticketRows : []).map((t: any) => ({
+        ...t,
+        ticket_code: t.ticket_code || `#TKT-${String(t.id).padStart(4, '0')}`,
+        schedule: [t.event_date, t.event_time].filter(Boolean).join(' ').trim(),
+        total: Number(t.amount || 0),
+      }));
+      eventCount = tickets.length;
+    } catch (err) {
+      console.error('[getRealtimeProfile][ticket_transactions]', err);
+    }
+
+    res.json({
+      user: {
+        id: userId,
+        name: userRow.name,
+        email: userEmail,
+        phone: userRow.phone || null,
+        member_code: memberCode,
+      },
+      stats: {
+        borrowedCount,
+        eventCount,
+        favoriteCount,
+        reviewCount,
+      },
+      borrowings,
+      favorites,
+      reviews,
+      avgRating,
+      totalLikes,
+      orders,
+      tickets,
+    });
+  } catch (err: any) {
+    console.error('[getRealtimeProfile]', err);
+    res.status(500).json({ message: 'Gagal mengambil profil realtime pengguna.' });
+  }
+}
+
+/**
+ * POST /api/users/favorites/toggle
+ * Menambah atau menghapus buku favorit user berdasarkan email.
+ */
+export async function toggleFavorite(req: Request, res: Response) {
+  try {
+    const email = req.body.email ? String(req.body.email).trim() : '';
+    const bookId = req.body.bookId ?? req.body.book_id;
+
+    if (!email || !bookId) {
+      return res.status(400).json({ message: 'email dan bookId wajib diisi.' });
+    }
+
+    const [userRows]: any = await pool.query(
+      'SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1',
+      [email]
+    );
+    if (!userRows || userRows.length === 0) {
+      return res.status(404).json({ message: 'Pengguna tidak ditemukan.' });
+    }
+
+    const userId = Number(userRows[0].id);
+    const [existing]: any = await pool.query(
+      'SELECT id FROM favorites WHERE user_id = ? AND book_id = ? LIMIT 1',
+      [userId, bookId]
+    );
+
+    if (existing && existing.length > 0) {
+      await pool.query('DELETE FROM favorites WHERE user_id = ? AND book_id = ?', [userId, bookId]);
+      return res.json({ success: true, isFavorite: false, message: 'Buku dihapus dari favorit.' });
+    }
+
+    await pool.query('INSERT INTO favorites (user_id, book_id) VALUES (?, ?)', [userId, bookId]);
+    res.status(201).json({ success: true, isFavorite: true, message: 'Buku ditambahkan ke favorit.' });
+  } catch (err: any) {
+    console.error('[toggleFavorite]', err);
+    res.status(500).json({ message: 'Gagal memperbarui favorit buku.' });
+  }
+}
+
+/**
+ * POST /api/users/reviews
+ * Menyimpan ulasan buku user berdasarkan email.
+ */
+export async function createReview(req: Request, res: Response) {
+  try {
+    const email = req.body.email ? String(req.body.email).trim() : '';
+    const bookId = req.body.bookId ?? req.body.book_id;
+    const rating = Number(req.body.rating);
+    const comment = req.body.comment ? String(req.body.comment).trim() : '';
+
+    if (!email || !bookId || !Number.isFinite(rating) || rating < 1 || rating > 5) {
+      return res.status(400).json({ message: 'email, bookId, dan rating (1-5) wajib diisi.' });
+    }
+
+    const [userRows]: any = await pool.query(
+      'SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1',
+      [email]
+    );
+    if (!userRows || userRows.length === 0) {
+      return res.status(404).json({ message: 'Pengguna tidak ditemukan.' });
+    }
+
+    const userId = Number(userRows[0].id);
+    const [result]: any = await pool.query(
+      'INSERT INTO reviews (user_id, book_id, rating, comment) VALUES (?, ?, ?, ?)',
+      [userId, bookId, rating, comment]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Ulasan berhasil disimpan.',
+      data: { id: result?.insertId, user_id: userId, book_id: bookId, rating, comment },
+    });
+  } catch (err: any) {
+    console.error('[createReview]', err);
+    res.status(500).json({ message: 'Gagal menyimpan ulasan buku.' });
+  }
+}
+
 module.exports = {
   getUsers,
   getProfile,
+  getRealtimeProfile,
+  toggleFavorite,
+  createReview,
   verifyUser,
   deleteUser,
 };

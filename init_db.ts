@@ -230,6 +230,9 @@ export async function initDb() {
   await ensureColumn(connection, 'ticket_transactions', 'payment_method', 'VARCHAR(50) NULL');
   await ensureColumn(connection, 'ticket_transactions', 'tier_id', 'INT NULL');
   await ensureColumn(connection, 'ticket_transactions', 'tier_name', 'VARCHAR(50) NULL');
+  try {
+    await connection.query('ALTER TABLE ticket_transactions ADD COLUMN user_id INT NULL');
+  } catch {}
 
   // ─── TABEL 6: TRANSACTIONS (Transaksi Gateway Midtrans Kedai & Tiket) ─────────
   await connection.query(`
@@ -308,6 +311,31 @@ export async function initDb() {
   await ensureColumn(connection, 'books', 'year', "VARCHAR(10) NULL DEFAULT '2024'");
   await ensureColumn(connection, 'books', 'digital_url', 'TEXT NULL');
   await ensureColumn(connection, 'books', 'efaksimili_url', 'TEXT NULL');
+
+  // ─── TABEL 7B: FAVORITES (Buku Favorit User) ────────────────────────────────
+  await connection.query(`
+    CREATE TABLE IF NOT EXISTS favorites (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      user_id INT NOT NULL,
+      book_id INT NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY unique_user_book (user_id, book_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  `);
+
+  // ─── TABEL 7C: REVIEWS (Ulasan Buku User) ───────────────────────────────────
+  await connection.query(`
+    CREATE TABLE IF NOT EXISTS reviews (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      user_id INT NOT NULL,
+      book_id INT NOT NULL,
+      rating DECIMAL(2,1) NOT NULL DEFAULT 5.0,
+      comment TEXT,
+      likes_count INT NOT NULL DEFAULT 0,
+      curator_note TEXT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  `);
 
   // ─── TABEL 8: BOOK_LOANS (Peminjaman & Riwayat Buku) ─────────────────────────
   await connection.query(`

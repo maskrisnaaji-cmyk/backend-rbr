@@ -2,12 +2,24 @@ import express from 'express';
 import {
   getUsers,
   getProfile,
+  getRealtimeProfile,
+  toggleFavorite,
+  createReview,
   verifyUser,
   deleteUser,
 } from '../controllers/userController';
 import { verifyToken } from '../middleware/authMiddleware';
 
 const router = express.Router();
+
+// GET /api/users/realtime-profile — Profil realtime berdasarkan email atau userId
+router.get('/realtime-profile', getRealtimeProfile);
+
+// POST /api/users/favorites/toggle — Tambah/hapus buku favorit berdasarkan email
+router.post('/favorites/toggle', toggleFavorite);
+
+// POST /api/users/reviews — Simpan ulasan buku berdasarkan email
+router.post('/reviews', createReview);
 
 // GET /api/users/profile & GET /api/members/profile — Profil pengguna yang sedang login
 router.get('/profile', verifyToken, getProfile);

@@ -63,9 +63,16 @@ export const getOrders = async (_req: Request, res: Response) => {
 /** POST /api/kedai/orders */
 export const createOrder = async (req: Request, res: Response) => {
   try {
-    const { order_code, table_number, items, total_price, user_id } = req.body;
-    // Ambil user_id dari JWT atau body
-    const userId = (req as any).user?.id || user_id || null;
+    const { order_code, table_number, items, total_price, user_id, userId: bodyUserId, email } = req.body;
+    // Ambil user_id dari JWT, body, atau lookup email
+    let userId = (req as any).user?.id || user_id || bodyUserId || null;
+    if (!userId && email) {
+      const [uRows] = await pool.query<RowDataPacket[]>(
+        'SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1',
+        [String(email).trim()]
+      );
+      if (uRows && uRows.length > 0) userId = uRows[0].id;
+    }
     const orderCode = String(order_code || `RBR-KEDAI-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '');
     const table = String(table_number || 'Meja 01');
     const orderItems = toItems(items);

@@ -14,6 +14,9 @@ router.post('/snap', paymentController.createTransaction);
 // POST /api/payment/notification — Webhook Midtrans callback
 router.post('/notification', paymentController.handleNotification);
 
+// POST /api/payment/confirm & /api/payments/confirm — Konfirmasi pembayaran dari client
+router.post('/confirm', paymentController.confirmPayment);
+
 // GET /api/payment/status/:orderId — Cek status pembayaran dan sinkronkan dengan database
 router.get('/status/:orderId', paymentController.checkStatus);
 

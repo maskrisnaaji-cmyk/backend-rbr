@@ -476,7 +476,8 @@ export const bookEvent = async (req: Request, res: Response) => {
     // 5. Catat ke ticket_transactions dengan mengunci tier_name (cegah duplikasi per order_id / 30 detik terakhir)
     let transactionId = null;
     const cleanOrderId = order_id || `RBR-EVT-${Date.now()}`;
-    const cleanEmail = customer_email || '';
+    const cleanEmail = String(customer_email || req.body.email || '').trim();
+    const cleanName = String(customer_name || req.body.name || '').trim();
     const rawPm = String(payment_method || '').trim().toLowerCase();
     const isDigital = !['cash', 'tunai', 'kasir', 'bayar di kasir', 'pay_at_cashier'].includes(rawPm);
     const nextStatus = isDigital ? 'Menunggu Pembayaran' : 'Lunas';
@@ -527,14 +528,41 @@ export const bookEvent = async (req: Request, res: Response) => {
       existingTx = rows || [];
     }
 
+    let resolvedUserId = (req as any).user?.id || req.body.userId || req.body.user_id || null;
+    if (!resolvedUserId && cleanEmail) {
+      const [uRows]: any = await conn.execute(
+        'SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1',
+        [cleanEmail]
+      );
+      if (uRows && uRows.length > 0) {
+        resolvedUserId = uRows[0].id;
+      } else {
+        const displayName = cleanName || cleanEmail.split('@')[0] || 'Pengunjung RBR';
+        try {
+          const [ins]: any = await conn.execute(
+            'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+            [displayName, cleanEmail, 'GUEST_BOOKING', 'member']
+          );
+          if (ins?.insertId) resolvedUserId = ins.insertId;
+        } catch {
+          const [ins]: any = await conn.execute(
+            'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+            [displayName, cleanEmail, 'GUEST_BOOKING', 'user']
+          );
+          if (ins?.insertId) resolvedUserId = ins.insertId;
+        }
+      }
+    }
+
     if (existingTx.length > 0) {
       const existingRow = existingTx[0];
       const finalStatus = existingRow.status === 'Lunas' || existingRow.status === 'paid' ? existingRow.status : nextStatus;
       await conn.execute(
         `UPDATE ticket_transactions
-         SET customer_name = ?, customer_email = ?, quantity = ?, amount = ?, order_id = ?, payment_method = ?, status = ?, tier_id = ?, tier_name = ?, snap_token = ?, redirect_url = ?
+         SET user_id = COALESCE(user_id, ?), customer_name = ?, customer_email = ?, quantity = ?, amount = ?, order_id = ?, payment_method = ?, status = ?, tier_id = ?, tier_name = ?, snap_token = ?, redirect_url = ?
          WHERE id = ?`,
         [
+          resolvedUserId,
           customer_name || '',
           cleanEmail,
           qty,
@@ -553,9 +581,10 @@ export const bookEvent = async (req: Request, res: Response) => {
     } else {
       const [ttResult]: any = await conn.execute(
         `INSERT INTO ticket_transactions
-          (event_id, customer_name, customer_email, quantity, amount, order_id, payment_method, status, tier_id, tier_name, snap_token, redirect_url)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (user_id, event_id, customer_name, customer_email, quantity, amount, order_id, payment_method, status, tier_id, tier_name, snap_token, redirect_url)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
+          resolvedUserId,
           id,
           customer_name || '',
           cleanEmail,

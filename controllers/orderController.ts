@@ -344,8 +344,34 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
       time,
     } = req.body;
 
-    // Ambil user_id dari JWT (jika login) atau dari body request
-    const userId: number | null = extractUserId(req);
+    // Ambil user_id dari JWT (jika login) atau dari body request, atau resolve/auto-insert via email
+    let userId: number | null = extractUserId(req);
+    const bodyEmail = String(req.body.email || req.body.customer_email || '').trim();
+    const bodyName = String(req.body.name || req.body.customer_name || '').trim();
+    if (!userId && bodyEmail) {
+      const [uRows]: any = await pool.query(
+        'SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1',
+        [bodyEmail]
+      );
+      if (uRows && uRows.length > 0) {
+        userId = Number(uRows[0].id);
+      } else {
+        const displayName = bodyName || bodyEmail.split('@')[0] || 'Pengunjung RBR';
+        try {
+          const [ins]: any = await pool.query(
+            'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+            [displayName, bodyEmail, 'GUEST_CHECKOUT', 'member']
+          );
+          if (ins?.insertId) userId = Number(ins.insertId);
+        } catch {
+          const [ins]: any = await pool.query(
+            'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+            [displayName, bodyEmail, 'GUEST_CHECKOUT', 'user']
+          );
+          if (ins?.insertId) userId = Number(ins.insertId);
+        }
+      }
+    }
 
     const rawCode = order_code || id || `RBR-${Math.floor(1000 + Math.random() * 9000)}`;
     const formattedCode = rawCode.startsWith('#') ? rawCode.substring(1) : rawCode;

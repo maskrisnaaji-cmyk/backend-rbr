@@ -1405,3 +1405,57 @@ export const handleNotification = async (req: Request, res: Response) => {
     return res.status(200).json({ status: 'ok', message: err.message });
   }
 };
+
+/**
+ * POST /api/payment/confirm & /api/payments/confirm
+ * Konfirmasi pembayaran dari client (karena webhook Midtrans tidak menjangkau localhost).
+ * Mengubah status transaksi di MySQL (orders & ticket_transactions) menjadi SETTLEMENT.
+ */
+export const confirmPayment = async (req: Request, res: Response) => {
+  try {
+    const rawOrderId = req.body.orderId || req.body.order_id || req.body.ticketCode || req.body.ticket_code || req.body.id;
+    const orderId = String(rawOrderId || '').trim();
+
+    if (!orderId) {
+      return res.status(400).json({
+        success: false,
+        message: 'orderId atau ticketCode wajib diisi.',
+      });
+    }
+
+    const cleanCode = orderId.startsWith('#') ? orderId.substring(1) : orderId;
+
+    const [orderResult]: any = await pool.query(
+      `UPDATE orders
+       SET payment_status = 'SETTLEMENT',
+           paid_at = COALESCE(paid_at, NOW()),
+           status = CASE WHEN status IN ('menunggu', 'UNPAID', 'PENDING', '') OR status IS NULL THEN 'diproses' ELSE status END
+       WHERE order_code = ? OR order_code = ? OR id = ?`,
+      [orderId, cleanCode, orderId]
+    );
+
+    const [ticketResult]: any = await pool.query(
+      `UPDATE ticket_transactions
+       SET status = 'SETTLEMENT'
+       WHERE order_id = ? OR order_id = ? OR ticket_code = ?`,
+      [orderId, cleanCode, orderId]
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: 'Pembayaran berhasil dikonfirmasi (SETTLEMENT).',
+      data: {
+        orderId,
+        status: 'SETTLEMENT',
+        updatedOrders: orderResult?.affectedRows || 0,
+        updatedTickets: ticketResult?.affectedRows || 0,
+      },
+    });
+  } catch (err: any) {
+    console.error('[paymentController] confirmPayment error:', err.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal mengonfirmasi pembayaran.',
+    });
+  }
+};

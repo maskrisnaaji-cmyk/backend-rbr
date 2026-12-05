@@ -10,7 +10,7 @@ import {
 } from '../models/orderModel';
 import { createUserNotification } from '../models/notificationModel';
 import { AuthRequest, extractUserId } from '../middleware/authMiddleware';
-import { normalizeTableNumber, releaseTableIfNoActiveOrders, syncTableForOrder } from '../models/tableModel';
+import { normalizeTableNumber, occupyTableForOrder, releaseTableIfNoActiveOrders } from '../models/tableModel';
 import { formatMidtransPaymentMethod } from './paymentController';
 
 const CASH_PAYMENT_METHODS = [
@@ -144,8 +144,9 @@ export function formatOrderRow(row: any) {
   return {
     id: row.id,
     order_code: row.order_code || row.id,
-    table_number: row.table_number || 'Meja 01',
-    table: row.table_number || 'Meja 01', // alias untuk komponen UI yang memakai .table
+    order_type: row.order_type || 'DINE IN',
+    table_number: row.table_number || null,
+    table: row.table_number || null, // alias untuk komponen UI yang memakai .table
     items: itemsArr,                     // array objek { name, qty, price }
     items_summary: itemsSummary,         // ringkasan string ramah UI
     total_price: totalPrice,
@@ -376,7 +377,12 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
     const rawCode = order_code || id || `RBR-${Math.floor(1000 + Math.random() * 9000)}`;
     const formattedCode = rawCode.startsWith('#') ? rawCode.substring(1) : rawCode;
     const rowId = formattedCode.startsWith('RBR-') ? formattedCode : `RBR-${formattedCode}`;
-    const tableNum = normalizeTableNumber(table_number || table || 'Meja 01');
+    const rawOrderType = String(req.body.order_type || '').trim().toUpperCase();
+    const orderType = rawOrderType === 'TAKE AWAY' || rawOrderType === 'TAKEAWAY' ? 'TAKE AWAY' : 'DINE IN';
+    const rawTableInput = table_number || table;
+    const tableNum = orderType === 'TAKE AWAY'
+      ? (rawTableInput ? String(rawTableInput).trim() : null)
+      : normalizeTableNumber(rawTableInput || 'Meja 01');
 
     const normalizedItems = normalizeItems(items);
     const itemsJsonStr = JSON.stringify(normalizedItems);
@@ -421,9 +427,12 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
       orderTime,
       paymentMethod,
       serverExpiredAt,
-      userId
+      userId,
+      orderType
     );
-    await syncTableForOrder(tableNum);
+    if (orderType === 'DINE IN' && tableNum) {
+      await occupyTableForOrder(tableNum, bodyEmail || null, bodyName || null);
+    }
 
     const created = await getOrderByIdOrCode(rowId);
     res.status(201).json({
@@ -542,9 +551,6 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
     const userId: number | null = orderRow.user_id || null;
 
     await updateOrderStatusById(targetOrderStatus, targetStatus, targetId);
-    if (targetOrderStatus === 'Selesai') {
-      await releaseTableIfNoActiveOrders(orderRow.table_number);
-    }
 
     // Kirim notifikasi ke user pemesan sesuai status baru
     let notifTitle = 'Update Status Pesanan';

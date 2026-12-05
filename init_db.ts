@@ -382,7 +382,8 @@ export async function initDb() {
     CREATE TABLE IF NOT EXISTS orders (
       id VARCHAR(50) PRIMARY KEY,
       order_code VARCHAR(50) NULL,
-      table_number VARCHAR(50) NOT NULL,
+      order_type VARCHAR(20) NOT NULL DEFAULT 'DINE IN',
+      table_number VARCHAR(50) NULL,
       items LONGTEXT NOT NULL,
       total_price INT NOT NULL DEFAULT 0,
       items_json TEXT NULL,
@@ -399,7 +400,11 @@ export async function initDb() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `);
   await ensureColumn(connection, 'orders', 'order_code', 'VARCHAR(50) NULL');
+  await ensureColumn(connection, 'orders', 'order_type', "VARCHAR(20) NOT NULL DEFAULT 'DINE IN'");
   await ensureColumn(connection, 'orders', 'total_price', 'INT NOT NULL DEFAULT 0');
+  try {
+    await connection.query('ALTER TABLE orders MODIFY COLUMN table_number VARCHAR(50) NULL');
+  } catch (_) {}
   await ensureColumn(connection, 'orders', 'items_json', 'TEXT NULL');
   await ensureColumn(connection, 'orders', 'items_summary', 'TEXT NULL');
   await ensureColumn(connection, 'orders', 'payment_status', "VARCHAR(20) NOT NULL DEFAULT 'UNPAID'");
@@ -417,20 +422,42 @@ export async function initDb() {
       id INT AUTO_INCREMENT PRIMARY KEY,
       table_number VARCHAR(50) NOT NULL UNIQUE,
       capacity INT NOT NULL DEFAULT 2,
-      status ENUM('AVAILABLE', 'OCCUPIED') NOT NULL DEFAULT 'AVAILABLE',
+      status ENUM('kosong', 'terisi') NOT NULL DEFAULT 'kosong',
+      occupied_by_email VARCHAR(255) NULL,
+      occupied_by_name VARCHAR(255) NULL,
+      occupied_at DATETIME NULL,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `);
-  const [tableCountRows] = await connection.query('SELECT COUNT(*) AS count FROM kedai_tables');
-  if (Number((tableCountRows as any[])[0]?.count || 0) === 0) {
-    await connection.query(
-      `INSERT INTO kedai_tables (table_number, capacity, status) VALUES
-       ('Meja 01', 2, 'AVAILABLE'), ('Meja 02', 2, 'AVAILABLE'),
-       ('Meja 03', 2, 'AVAILABLE'), ('Meja 04', 2, 'AVAILABLE'),
-       ('Meja 05', 2, 'AVAILABLE'), ('Meja 06', 2, 'AVAILABLE'),
-       ('Meja 07', 2, 'AVAILABLE'), ('Meja 08', 2, 'AVAILABLE')`,
-    );
-  }
+  await ensureColumn(connection, 'kedai_tables', 'occupied_by_email', 'VARCHAR(255) NULL');
+  await ensureColumn(connection, 'kedai_tables', 'occupied_by_name', 'VARCHAR(255) NULL');
+  await ensureColumn(connection, 'kedai_tables', 'occupied_at', 'DATETIME NULL');
+  try {
+    await connection.query("UPDATE kedai_tables SET status = 'kosong' WHERE status = 'AVAILABLE'");
+    await connection.query("UPDATE kedai_tables SET status = 'terisi' WHERE status = 'OCCUPIED'");
+    await connection.query("ALTER TABLE kedai_tables MODIFY COLUMN status ENUM('kosong', 'terisi') NOT NULL DEFAULT 'kosong'");
+  } catch (_) {}
+  await connection.query(
+    `INSERT IGNORE INTO kedai_tables (table_number, capacity, status) VALUES
+     ('Meja 01', 2, 'kosong'), ('Meja 02', 2, 'kosong'),
+     ('Meja 03', 2, 'kosong'), ('Meja 04', 2, 'kosong'),
+     ('Meja 05', 2, 'kosong'), ('Meja 06', 2, 'kosong'),
+     ('Meja 07', 2, 'kosong'), ('Meja 08', 2, 'kosong')`,
+  );
+  await connection.query(`
+    UPDATE kedai_tables
+    SET status = 'kosong',
+        occupied_by_email = NULL,
+        occupied_by_name = NULL,
+        occupied_at = NULL
+    WHERE occupied_by_email IS NULL
+       OR table_number NOT IN (
+         SELECT DISTINCT table_number FROM orders
+         WHERE table_number IS NOT NULL
+           AND LOWER(COALESCE(order_status, status, '')) NOT IN
+             ('selesai', 'completed', 'done', 'batal', 'dibatalkan', 'batal (kedaluwarsa)')
+       )
+  `);
 
   // ─── TABEL 10: AI_INSIGHTS (Riwayat Tanya-Jawab Chatbot AI Budaya) ────────────
   await connection.query(`

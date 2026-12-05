@@ -172,25 +172,6 @@ export async function getProfile(req: Request, res: Response) {
  */
 export async function getRealtimeProfile(req: Request, res: Response) {
   try {
-    // Perbaikan satu kali untuk akun user@rbr.com yang terlanjur tertimpa/duplikat
-    try {
-      await pool.query(
-        `UPDATE users SET name = 'Ratna Anindita'
-         WHERE LOWER(TRIM(email)) = 'user@rbr.com'
-           AND (name = 'Lynch No Mercy' OR LOWER(TRIM(name)) = 'user' OR TRIM(COALESCE(name, '')) = '')`
-      );
-      const [dupRows]: any = await pool.query(
-        `SELECT id FROM users WHERE LOWER(TRIM(email)) = 'user@rbr.com' ORDER BY id ASC`
-      );
-      if (Array.isArray(dupRows) && dupRows.length > 1) {
-        const primaryId = Number(dupRows[0].id);
-        await pool.query(
-          `DELETE FROM users WHERE LOWER(TRIM(email)) = 'user@rbr.com' AND id != ?`,
-          [primaryId]
-        );
-      }
-    } catch {}
-
     const rawUserId = req.query.userId ? String(req.query.userId).trim() : '';
     const rawEmail = req.query.email ? String(req.query.email).trim() : '';
     const rawName = req.query.name ? String(req.query.name).trim() : '';

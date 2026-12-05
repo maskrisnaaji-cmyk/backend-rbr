@@ -3,7 +3,8 @@ import pool from '../config/db';
 export interface Order {
   id: string;
   order_code: string;
-  table_number: string;
+  order_type?: 'DINE IN' | 'TAKE AWAY' | string;
+  table_number: string | null;
   items: string;
   total_price: number;
   total?: string | null;
@@ -33,7 +34,7 @@ export const getOrderByIdOrCode = async (id: any) => {
 
 export const insertOrUpdateOrder = async (
   rowId: string,
-  tableNum: string,
+  tableNum: string | null,
   itemsJsonStr: string,
   calcPrice: number,
   totalFormatted: string,
@@ -43,13 +44,15 @@ export const insertOrUpdateOrder = async (
   orderTime: string,
   paymentMethod: string = 'kasir',
   expiredAt: Date | string | null = null,
-  userId: number | null = null
+  userId: number | null = null,
+  orderType: string = 'DINE IN'
 ) => {
   try {
     const [result] = await pool.execute(
-      `INSERT INTO orders (id, order_code, table_number, items, total_price, total, payment_status, order_status, status, time, payment_method, expired_at, user_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO orders (id, order_code, order_type, table_number, items, total_price, total, payment_status, order_status, status, time, payment_method, expired_at, user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
+         order_type = VALUES(order_type),
          table_number = VALUES(table_number),
          items = VALUES(items),
          total_price = VALUES(total_price),
@@ -64,6 +67,7 @@ export const insertOrUpdateOrder = async (
       [
         rowId,
         rowId,
+        orderType,
         tableNum,
         itemsJsonStr,
         calcPrice,

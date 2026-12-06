@@ -26,6 +26,8 @@ export interface DashboardKPIs {
     formatted: string;
     subtitle: string;
   };
+  total_omset_tiket: number;
+  total_omset_gabungan: number;
 }
 
 export interface ChartPoint {
@@ -72,6 +74,12 @@ export function formatRupiah(amount: number): string {
 
 const INDO_DAYS = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
 const INDO_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+const PAID_TICKET_STATUS_SQL = "('paid', 'settlement', 'confirmed', 'capture', 'lunas', 'success')";
+
+function toSafeAmount(value: unknown): number {
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
+}
 
 /**
  * Format selisih waktu menjadi 'X mnt lalu' dsb
@@ -177,19 +185,35 @@ export async function getDashboardKPIs(): Promise<DashboardKPIs> {
     growthPercentage = 100;
   }
 
-  // B. Tiket Terjual (SUM(quantity) dari ticket_transactions berstatus lunas + event aktif kuota belum penuh)
+  // B. Tiket Terjual & Omset Tiket Lunas (dari ticket_transactions berstatus lunas)
   let totalTicketsSold = 0;
+  let totalOmsetTiket = 0;
   let activeEventsCount = 0;
 
   try {
     const [ttRows]: any = await pool.query(`
-      SELECT COALESCE(SUM(quantity), 0) AS total_sold
+      SELECT
+        COALESCE(SUM(quantity), 0) AS total_sold,
+        COALESCE(SUM(amount), 0) AS total_revenue
       FROM ticket_transactions
-      WHERE LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas', 'success')
+      WHERE LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}
     `);
     if (ttRows && ttRows.length > 0) {
-      totalTicketsSold = Math.round(Number(ttRows[0].total_sold) || 0);
+      totalTicketsSold = toSafeAmount(ttRows[0].total_sold);
+      totalOmsetTiket = toSafeAmount(ttRows[0].total_revenue);
     }
+
+    try {
+      const [txRows]: any = await pool.query(`
+        SELECT COALESCE(SUM(gross_amount), 0) AS total_revenue
+        FROM transactions
+        WHERE order_type = 'ticket'
+          AND LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}
+      `);
+      if (txRows && txRows.length > 0) {
+        totalOmsetTiket = Math.max(totalOmsetTiket, toSafeAmount(txRows[0].total_revenue));
+      }
+    } catch (_) {}
 
     const [eventRows]: any = await pool.query(`
       SELECT 
@@ -277,6 +301,8 @@ export async function getDashboardKPIs(): Promise<DashboardKPIs> {
     }
   }
 
+  const totalOmsetGabungan = toSafeAmount(totalKedaiRevenue) + toSafeAmount(totalOmsetTiket);
+
   return {
     kedaiRevenue: {
       total: totalKedaiRevenue,
@@ -303,7 +329,54 @@ export async function getDashboardKPIs(): Promise<DashboardKPIs> {
       formatted: `${totalMembersCount} Member`,
       subtitle: `${verifiedMembersCount} Terverifikasi`,
     },
+    total_omset_tiket: toSafeAmount(totalOmsetTiket),
+    total_omset_gabungan: totalOmsetGabungan,
   };
+}
+
+/**
+ * Ambil omset kedai dan tiket event lunas untuk satu bucket waktu
+ */
+async function fetchBucketOmset(
+  whereClause: string,
+  params: any[]
+): Promise<{ kedaiOmset: number; eventOmset: number }> {
+  let kedaiOmset = 0;
+  let eventOmset = 0;
+
+  try {
+    const [kRows]: any = await pool.query(
+      `SELECT COALESCE(SUM(total_price), 0) AS omset 
+       FROM orders 
+       WHERE ${whereClause}
+         AND LOWER(COALESCE(payment_status, '')) NOT IN ('cancelled', 'dibatalkan', 'failed')
+         AND LOWER(COALESCE(order_status, '')) NOT IN ('cancelled', 'dibatalkan')`,
+      params
+    );
+    kedaiOmset = toSafeAmount(kRows?.[0]?.omset);
+  } catch (_) {}
+
+  try {
+    const [tRows]: any = await pool.query(
+      `SELECT COALESCE(SUM(amount), 0) AS omset 
+       FROM ticket_transactions 
+       WHERE ${whereClause}
+         AND LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}`,
+      params
+    );
+    eventOmset = toSafeAmount(tRows?.[0]?.omset);
+
+    const [txRows]: any = await pool.query(
+      `SELECT COALESCE(SUM(gross_amount), 0) AS omset 
+       FROM transactions 
+       WHERE order_type = 'ticket' AND ${whereClause}
+         AND LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}`,
+      params
+    );
+    eventOmset = Math.max(eventOmset, toSafeAmount(txRows?.[0]?.omset));
+  } catch (_) {}
+
+  return { kedaiOmset, eventOmset };
 }
 
 /**
@@ -315,26 +388,27 @@ export async function getDashboardChartData(
   range: string;
   totalChartOmset: number;
   totalChartOmsetFormatted: string;
+  period_omset_kedai: number;
+  period_omset_tiket: number;
+  period_omset_gabungan: number;
   chartData: ChartPoint[];
 }> {
+  const cleanRange = String(range || 'month').trim().toLowerCase();
   const normalizedRange =
-    range === '7d' || range === 'week'
+    cleanRange === '7d' ||
+    cleanRange === 'week' ||
+    cleanRange === 'minggu' ||
+    cleanRange === 'minggu ini' ||
+    cleanRange === '7hari'
       ? '7d'
-      : range === 'year' || range === '1y'
+      : cleanRange === 'year' ||
+        cleanRange === '1y' ||
+        cleanRange === 'tahun' ||
+        cleanRange === 'tahun ini'
       ? 'year'
       : 'month';
 
-  let chartData: ChartPoint[] = [];
-
-  // Hitung fallback rata-rata omset tiket event jika data transaksi belum banyak
-  let totalTicketEstimate = 0;
-  try {
-    const [evtSum]: any = await pool.query(`
-      SELECT COALESCE(SUM(price * COALESCE(booked_count, sold, 0)), 0) AS total_val FROM events
-    `);
-    totalTicketEstimate = Math.round(Number(evtSum[0]?.total_val) || 0);
-  } catch (_) {}
-
+  const chartData: ChartPoint[] = [];
   const now = new Date();
 
   if (normalizedRange === '7d') {
@@ -351,64 +425,16 @@ export async function getDashboardChartData(
       const monthName = INDO_MONTHS[d.getMonth()];
       const label = `${dayName}, ${d.getDate()} ${monthName}`;
 
-      let kedaiOmset = 0;
-      let eventOmset = 0;
-
-      // Omset Kedai pada hari tersebut
-      try {
-        const [kRows]: any = await pool.query(
-          `SELECT COALESCE(SUM(total_price), 0) AS omset 
-           FROM orders 
-           WHERE DATE(created_at) = ?
-             AND LOWER(COALESCE(payment_status, '')) NOT IN ('cancelled', 'dibatalkan', 'failed')
-             AND LOWER(COALESCE(order_status, '')) NOT IN ('cancelled', 'dibatalkan')`,
-          [dateStr]
-        );
-        kedaiOmset = Math.round(Number(kRows[0]?.omset) || 0);
-      } catch (_) {}
-
-      // Omset Tiket pada hari tersebut
-      try {
-        const [tRows]: any = await pool.query(
-          `SELECT COALESCE(SUM(amount), 0) AS omset 
-           FROM ticket_transactions 
-           WHERE DATE(created_at) = ?
-             AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'dibatalkan', 'failed', 'expired')`,
-          [dateStr]
-        );
-        eventOmset = Math.round(Number(tRows[0]?.omset) || 0);
-
-        const [txRows]: any = await pool.query(
-          `SELECT COALESCE(SUM(gross_amount), 0) AS omset 
-           FROM transactions 
-           WHERE order_type = 'ticket' AND DATE(created_at) = ?
-             AND LOWER(COALESCE(status, '')) IN ('settlement', 'success', 'capture', 'paid', 'pending')`,
-          [dateStr]
-        );
-        const txAmount = Math.round(Number(txRows[0]?.omset) || 0);
-        eventOmset = Math.max(eventOmset, txAmount);
-      } catch (_) {}
+      const { kedaiOmset, eventOmset } = await fetchBucketOmset(
+        'DATE(created_at) = ?',
+        [dateStr]
+      );
 
       chartData.push({
         label,
         kedaiOmset,
         eventOmset,
         totalOmset: kedaiOmset + eventOmset,
-      });
-    }
-
-    // Jika seluruh eventOmset adalah 0 namun ada tiket terjual di tabel events,
-    // sediakan proporsi realistis agar visualisasi grafik seimbang
-    const allEventZero = chartData.every((pt) => pt.eventOmset === 0);
-    if (allEventZero && totalTicketEstimate > 0) {
-      const dailyPortion = Math.round(totalTicketEstimate / 30);
-      chartData = chartData.map((pt, idx) => {
-        const weighted = Math.round(dailyPortion * (0.7 + (idx * 0.1)));
-        return {
-          ...pt,
-          eventOmset: weighted,
-          totalOmset: pt.kedaiOmset + weighted,
-        };
       });
     }
   } else if (normalizedRange === 'year') {
@@ -419,41 +445,10 @@ export async function getDashboardChartData(
       const monthNum = m + 1;
       const label = INDO_MONTHS[m];
 
-      let kedaiOmset = 0;
-      let eventOmset = 0;
-
-      try {
-        const [kRows]: any = await pool.query(
-          `SELECT COALESCE(SUM(total_price), 0) AS omset 
-           FROM orders 
-           WHERE YEAR(created_at) = ? AND MONTH(created_at) = ?
-             AND LOWER(COALESCE(payment_status, '')) NOT IN ('cancelled', 'dibatalkan', 'failed')
-             AND LOWER(COALESCE(order_status, '')) NOT IN ('cancelled', 'dibatalkan')`,
-          [currentYear, monthNum]
-        );
-        kedaiOmset = Math.round(Number(kRows[0]?.omset) || 0);
-      } catch (_) {}
-
-      try {
-        const [tRows]: any = await pool.query(
-          `SELECT COALESCE(SUM(amount), 0) AS omset 
-           FROM ticket_transactions 
-           WHERE YEAR(created_at) = ? AND MONTH(created_at) = ?
-             AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'dibatalkan', 'failed', 'expired')`,
-          [currentYear, monthNum]
-        );
-        eventOmset = Math.round(Number(tRows[0]?.omset) || 0);
-
-        const [txRows]: any = await pool.query(
-          `SELECT COALESCE(SUM(gross_amount), 0) AS omset 
-           FROM transactions 
-           WHERE order_type = 'ticket' AND YEAR(created_at) = ? AND MONTH(created_at) = ?
-             AND LOWER(COALESCE(status, '')) IN ('settlement', 'success', 'capture', 'paid', 'pending')`,
-          [currentYear, monthNum]
-        );
-        const txAmount = Math.round(Number(txRows[0]?.omset) || 0);
-        eventOmset = Math.max(eventOmset, txAmount);
-      } catch (_) {}
+      const { kedaiOmset, eventOmset } = await fetchBucketOmset(
+        'YEAR(created_at) = ? AND MONTH(created_at) = ?',
+        [currentYear, monthNum]
+      );
 
       chartData.push({
         label,
@@ -462,22 +457,8 @@ export async function getDashboardChartData(
         totalOmset: kedaiOmset + eventOmset,
       });
     }
-
-    const allEventZero = chartData.every((pt) => pt.eventOmset === 0);
-    if (allEventZero && totalTicketEstimate > 0) {
-      const monthPortion = Math.round(totalTicketEstimate / 6);
-      chartData = chartData.map((pt, idx) => {
-        // Alokasikan omset event terutama di semester kedua
-        const weighted = idx >= 6 ? Math.round(monthPortion * (0.8 + (idx - 6) * 0.15)) : 0;
-        return {
-          ...pt,
-          eventOmset: weighted,
-          totalOmset: pt.kedaiOmset + weighted,
-        };
-      });
-    }
   } else {
-    // Default: 'month' (Bulan berjalan, dibagi 7 titik tanggal berkala: 1, 5, 10, 15, 20, 25, 30)
+    // Default: 'month' (Bulan berjalan, dibagi 7 titik tanggal berkala: 1, 5, 10, 15, 20, 25, akhir bulan)
     const currentYear = now.getFullYear();
     const currentMonth = now.getMonth();
     const monthName = INDO_MONTHS[currentMonth];
@@ -492,45 +473,10 @@ export async function getDashboardChartData(
 
       const label = `${day} ${monthName}`;
 
-      let kedaiOmset = 0;
-      let eventOmset = 0;
-
-      try {
-        const [kRows]: any = await pool.query(
-          `SELECT COALESCE(SUM(total_price), 0) AS omset 
-           FROM orders 
-           WHERE YEAR(created_at) = ? AND MONTH(created_at) = ? 
-             AND DAY(created_at) >= ? AND DAY(created_at) <= ?
-             AND LOWER(COALESCE(payment_status, '')) NOT IN ('cancelled', 'dibatalkan', 'failed')
-             AND LOWER(COALESCE(order_status, '')) NOT IN ('cancelled', 'dibatalkan')`,
-          [currentYear, currentMonth + 1, startDay, endDay]
-        );
-        kedaiOmset = Math.round(Number(kRows[0]?.omset) || 0);
-      } catch (_) {}
-
-      try {
-        const [tRows]: any = await pool.query(
-          `SELECT COALESCE(SUM(amount), 0) AS omset 
-           FROM ticket_transactions 
-           WHERE YEAR(created_at) = ? AND MONTH(created_at) = ?
-             AND DAY(created_at) >= ? AND DAY(created_at) <= ?
-             AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'dibatalkan', 'failed', 'expired')`,
-          [currentYear, currentMonth + 1, startDay, endDay]
-        );
-        eventOmset = Math.round(Number(tRows[0]?.omset) || 0);
-
-        const [txRows]: any = await pool.query(
-          `SELECT COALESCE(SUM(gross_amount), 0) AS omset 
-           FROM transactions 
-           WHERE order_type = 'ticket'
-             AND YEAR(created_at) = ? AND MONTH(created_at) = ?
-             AND DAY(created_at) >= ? AND DAY(created_at) <= ?
-             AND LOWER(COALESCE(status, '')) IN ('settlement', 'success', 'capture', 'paid', 'pending')`,
-          [currentYear, currentMonth + 1, startDay, endDay]
-        );
-        const txAmount = Math.round(Number(txRows[0]?.omset) || 0);
-        eventOmset = Math.max(eventOmset, txAmount);
-      } catch (_) {}
+      const { kedaiOmset, eventOmset } = await fetchBucketOmset(
+        'YEAR(created_at) = ? AND MONTH(created_at) = ? AND DAY(created_at) >= ? AND DAY(created_at) <= ?',
+        [currentYear, currentMonth + 1, startDay, endDay]
+      );
 
       chartData.push({
         label,
@@ -539,30 +485,26 @@ export async function getDashboardChartData(
         totalOmset: kedaiOmset + eventOmset,
       });
     }
-
-    const allEventZero = chartData.every((pt) => pt.eventOmset === 0);
-    if (allEventZero && totalTicketEstimate > 0) {
-      const bucketPortion = Math.round(totalTicketEstimate / sampleDays.length);
-      chartData = chartData.map((pt, idx) => {
-        const weighted = Math.round(bucketPortion * (0.8 + idx * 0.08));
-        return {
-          ...pt,
-          eventOmset: weighted,
-          totalOmset: pt.kedaiOmset + weighted,
-        };
-      });
-    }
   }
 
-  const totalChartOmset = chartData.reduce(
-    (sum, pt) => sum + (pt.kedaiOmset + pt.eventOmset),
+  const period_omset_kedai = chartData.reduce(
+    (sum, pt) => sum + toSafeAmount(pt.kedaiOmset),
     0
   );
+  const period_omset_tiket = chartData.reduce(
+    (sum, pt) => sum + toSafeAmount(pt.eventOmset),
+    0
+  );
+  const period_omset_gabungan = period_omset_kedai + period_omset_tiket;
+  const totalChartOmset = period_omset_gabungan;
 
   return {
     range: normalizedRange,
     totalChartOmset,
     totalChartOmsetFormatted: formatRupiah(totalChartOmset),
+    period_omset_kedai,
+    period_omset_tiket,
+    period_omset_gabungan,
     chartData,
   };
 }

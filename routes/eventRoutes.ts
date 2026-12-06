@@ -14,6 +14,7 @@ import {
   createWorkshopProposal,
   approveEvent,
   rejectEvent,
+  getEventTicketDetail,
   cancelEventTicket,
 } from '../controllers/eventController';
 
@@ -101,6 +102,7 @@ router.get('/', getAllEvents);
 router.post('/workshop-proposal', optionalVerifyToken, uploadWorkshopPosterOptional, createWorkshopProposal);
 router.put('/:id/approve', approveEvent);
 router.put('/:id/reject', rejectEvent);
+router.get('/tickets/:orderId', getEventTicketDetail); // Ambil detail tiket beserta pemesan & tier
 router.get('/:id', getEventById);
 router.post('/', createEvent);
 router.put('/:id', updateEvent);

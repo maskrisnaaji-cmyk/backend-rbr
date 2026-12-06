@@ -8,7 +8,7 @@ import {
   updateBookEfaksimili,
   syncBookAvailabilityModel,
 } from '../models/bookModel';
-import { getPublicEfaksimiliUrl } from '../middleware/uploadMiddleware';
+import { getPublicEfaksimiliUrl, normalizeUploadUrl } from '../middleware/uploadMiddleware';
 
 const normalizeBook = (b: any) => {
   const rawStatus = (b.status || '').trim();
@@ -128,13 +128,15 @@ export const createBook = async (req: Request, res: Response) => {
     const bookStatus = isExplicitDipinjam ? 'DIPINJAM' : 'TERSEDIA';
     const bookBorrower = isExplicitDipinjam ? (borrower || 'Anggota Pustaka') : (borrower && borrower !== '-' ? borrower : '-');
 
-    const bookCover = cover_image || coverImage || image || imageUrl || '';
+    const rawCover = cover_image || coverImage || image || imageUrl || '';
+    const bookCover = rawCover ? normalizeUploadUrl(String(rawCover)) : '';
     const bookSynopsis = synopsis || '';
     const bookYear = year || '2024';
 
     // Dukung upload file PDF langsung maupun pengiriman URL string
     const uploadedPdfUrl = req.file ? getPublicEfaksimiliUrl(req, req.file.filename) : null;
-    const bookEfaksimiliUrl = uploadedPdfUrl || efaksimili_url || efaksimiliUrl || digital_url || digitalUrl || null;
+    const rawEfaksimili = uploadedPdfUrl || efaksimili_url || efaksimiliUrl || digital_url || digitalUrl || null;
+    const bookEfaksimiliUrl = rawEfaksimili ? normalizeUploadUrl(String(rawEfaksimili)) : null;
     const bookDigitalUrl = bookEfaksimiliUrl;
 
     if (!bookTitle) {
@@ -197,7 +199,8 @@ export const updateBook = async (req: Request, res: Response) => {
 
     const current: any = existing[0];
     const targetId = current.id;
-    const coverValue = cover_image !== undefined ? cover_image : (coverImage !== undefined ? coverImage : (image !== undefined ? image : (imageUrl !== undefined ? imageUrl : current.cover_image)));
+    const rawCoverValue = cover_image !== undefined ? cover_image : (coverImage !== undefined ? coverImage : (image !== undefined ? image : (imageUrl !== undefined ? imageUrl : current.cover_image)));
+    const coverValue = typeof rawCoverValue === 'string' ? normalizeUploadUrl(rawCoverValue) : rawCoverValue;
 
     // Tentukan URL E-Faksimili: prioritas file baru yang diunggah > nilai eksplisit di body > nilai lama
     let finalEfaksimiliUrl: string | null = current.efaksimili_url || current.digital_url || null;
@@ -211,6 +214,9 @@ export const updateBook = async (req: Request, res: Response) => {
       finalEfaksimiliUrl = digital_url;
     } else if (digitalUrl !== undefined) {
       finalEfaksimiliUrl = digitalUrl;
+    }
+    if (typeof finalEfaksimiliUrl === 'string') {
+      finalEfaksimiliUrl = normalizeUploadUrl(finalEfaksimiliUrl);
     }
 
     let nextStatus = current.status;

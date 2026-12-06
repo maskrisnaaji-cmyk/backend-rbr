@@ -10,6 +10,7 @@ const snap = new midtransClient.Snap({
   clientKey: process.env.MIDTRANS_CLIENT_KEY || 'SB-Mid-server-cNRPfg50s3Xc.ZQuesNEDHdv',
 });
 import { AuthRequest, extractUserId } from '../middleware/authMiddleware';
+import { normalizeUploadUrl } from '../middleware/uploadMiddleware';
 import {
   getAllEvents as getAllEventsModel,
   getEventById as getEventByIdModel,
@@ -24,12 +25,15 @@ import {
   getEventTiersWithActive,
   lockAndGetActiveTier,
   refundTierQuota,
+  refundQuotaIdempotent,
+  claimOrDeductTierQuotaOnce,
   ensureDefaultTiers,
 } from '../models/presaleModel';
 import {
   getTicketTransactionByOrderId,
   updateTicketTransactionStatus,
 } from '../models/transactionModel';
+import { syncTicketStatusWithMidtrans } from './paymentController';
 
 // ─── Helper: pastikan inisialisasi tabel ditangani di init_db.ts ───────────────
 async function ensureBookedCountColumn() {
@@ -167,6 +171,24 @@ export const getEventById = async (req: Request, res: Response) => {
     if (rows.length === 0) {
       return res.status(404).json({ message: 'Event tidak ditemukan.' });
     }
+
+    // Sinkronkan tiket pending untuk event ini ke Midtrans sebelum menghitung kuota terjual
+    try {
+      const [pendingTickets]: any = await pool.execute(
+        `SELECT id, order_id, status, payment_method
+         FROM ticket_transactions
+         WHERE event_id = ?
+           AND LOWER(COALESCE(status, '')) IN ('menunggu pembayaran', 'pending', 'unpaid', '')
+           AND order_id IS NOT NULL
+         ORDER BY id DESC
+         LIMIT 10`,
+        [id]
+      );
+      if (Array.isArray(pendingTickets) && pendingTickets.length > 0) {
+        await Promise.all(pendingTickets.map((t: any) => syncTicketStatusWithMidtrans(t)));
+      }
+    } catch (_) {}
+
     const formatted = formatEventRow(rows[0]);
     const enriched = await enrichEventWithPresaleInfo(formatted);
     res.json(enriched);
@@ -205,6 +227,9 @@ export const createEvent = async (req: Request, res: Response) => {
       statusVal = 'Tiket Penuh';
     }
 
+    const rawImage = (image ?? banner_image ?? poster) || '';
+    const rawBanner = (banner_image ?? poster ?? image) || '';
+
     const result = await createEventModel(
       eventTitle,
       date || '',
@@ -215,8 +240,8 @@ export const createEvent = async (req: Request, res: Response) => {
       bookedVal,
       bookedVal,
       statusVal,
-      (image ?? banner_image ?? poster) || '',
-      (banner_image ?? poster ?? image) || '',
+      normalizeUploadUrl(String(rawImage)),
+      normalizeUploadUrl(String(rawBanner)),
       category || 'Budaya'
     );
 
@@ -340,8 +365,8 @@ export const updateEvent = async (req: Request, res: Response) => {
       newBooked,
       newBooked,
       newStatus,
-      newImage || '',
-      newBanner || '',
+      normalizeUploadUrl(String(newImage || '')),
+      normalizeUploadUrl(String(newBanner || '')),
       category !== undefined ? category : cur.category,
       id
     );
@@ -403,6 +428,12 @@ export const bookEvent = async (req: Request, res: Response) => {
       quantity = 1,
       customer_name,
       customer_email,
+      customer_phone,
+      nama_pemesan,
+      email_pemesan,
+      no_whatsapp,
+      jenis_tiket,
+      tier_name,
       order_id,
       payment_method,
     } = req.body;
@@ -424,10 +455,14 @@ export const bookEvent = async (req: Request, res: Response) => {
 
     const evRow = evRows[0];
     const [soldRows]: any = await conn.execute(
-      `SELECT COALESCE(SUM(quantity), 0) AS total_sold
-       FROM ticket_transactions
-       WHERE event_id = ?
-         AND LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas')`,
+      `SELECT COALESCE(SUM(dedup.qty), 0) AS total_sold
+       FROM (
+         SELECT MAX(COALESCE(quantity, 1)) AS qty
+         FROM ticket_transactions
+         WHERE event_id = ?
+           AND LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas')
+         GROUP BY COALESCE(NULLIF(TRIM(order_id), ''), CONCAT('tt-', id))
+       ) AS dedup`,
       [id]
     );
     const totalSold = Math.max(0, Math.round(Number(soldRows?.[0]?.total_sold) || 0));
@@ -461,23 +496,19 @@ export const bookEvent = async (req: Request, res: Response) => {
     const lockedUnitPrice = activeTier.price;
     const lockedTotalAmount = lockedUnitPrice * qty;
 
-    // 4. Update kuota event total
-    let newBooked = qty;
-    let newStatus = 'Tiket Tersedia';
     let evTitle = evRow.title || 'Event';
     const evQuota = Number(evRow.quota) || 0;
-    newBooked = totalSold + qty;
-    newStatus = evQuota > 0 && newBooked >= evQuota ? 'Tiket Penuh' : 'Tiket Tersedia';
-    await conn.execute(
-      'UPDATE events SET booked_count = ?, sold = ?, status = ? WHERE id = ?',
-      [newBooked, newBooked, newStatus, id]
-    );
+    let newBooked = Number(evRow.booked_count ?? evRow.sold ?? totalSold);
+    let newStatus = evQuota > 0 && newBooked >= evQuota ? 'Tiket Penuh' : 'Tiket Tersedia';
 
-    // 5. Catat ke ticket_transactions dengan mengunci tier_name (cegah duplikasi per order_id / 30 detik terakhir)
+    // 4. Catat ke ticket_transactions dengan mengunci tier_name (cegah duplikasi per order_id / 30 detik terakhir)
     let transactionId = null;
     const cleanOrderId = order_id || `RBR-EVT-${Date.now()}`;
-    const cleanEmail = String(customer_email || req.body.email || '').trim();
-    const cleanName = String(customer_name || req.body.name || '').trim();
+    const cleanEmail = String(email_pemesan ?? customer_email ?? req.body.email ?? '').trim();
+    const cleanName = String(nama_pemesan ?? customer_name ?? req.body.name ?? '').trim();
+    const rawPhone = String(no_whatsapp ?? customer_phone ?? req.body.phone ?? req.body.whatsapp ?? '').trim();
+    const cleanPhone = rawPhone === '081234567890' ? '' : rawPhone;
+    const selectedTierName = String(jenis_tiket ?? tier_name ?? activeTier.tier_name ?? '').trim() || activeTier.tier_name;
     const rawPm = String(payment_method || '').trim().toLowerCase();
     const isDigital = !['cash', 'tunai', 'kasir', 'bayar di kasir', 'pay_at_cashier'].includes(rawPm);
     const nextStatus = isDigital ? 'Menunggu Pembayaran' : 'Lunas';
@@ -497,9 +528,9 @@ export const bookEvent = async (req: Request, res: Response) => {
           gross_amount: grossAmountInt,
         },
         customer_details: {
-          first_name: (customer_name && String(customer_name).trim()) || 'Pengunjung RBR',
-          email: (cleanEmail && String(cleanEmail).trim()) || 'customer@rumahbudayaratna.id',
-          phone: '081234567890',
+          first_name: cleanName || 'Pengunjung RBR',
+          email: cleanEmail || 'customer@rumahbudayaratna.id',
+          phone: cleanPhone || '081234567890',
         },
         callbacks: {
           finish: 'https://rumahbudayaratna.id/payment-finish',
@@ -513,7 +544,7 @@ export const bookEvent = async (req: Request, res: Response) => {
     let existingTx: any[] = [];
     if (cleanEmail) {
       const [rows]: any = await conn.execute(
-        `SELECT id, status FROM ticket_transactions
+        `SELECT id, status, COALESCE(is_quota_deducted, 0) AS is_quota_deducted FROM ticket_transactions
          WHERE order_id = ?
             OR (customer_email = ? AND event_id = ? AND status IN ('Menunggu Pembayaran', 'Lunas', 'pending', 'paid') AND created_at >= NOW() - INTERVAL 30 SECOND)
          ORDER BY id DESC LIMIT 1`,
@@ -522,7 +553,7 @@ export const bookEvent = async (req: Request, res: Response) => {
       existingTx = rows || [];
     } else {
       const [rows]: any = await conn.execute(
-        'SELECT id, status FROM ticket_transactions WHERE order_id = ? LIMIT 1',
+        'SELECT id, status, COALESCE(is_quota_deducted, 0) AS is_quota_deducted FROM ticket_transactions WHERE order_id = ? LIMIT 1',
         [cleanOrderId]
       );
       existingTx = rows || [];
@@ -554,24 +585,27 @@ export const bookEvent = async (req: Request, res: Response) => {
       }
     }
 
+    let alreadyDeducted = false;
     if (existingTx.length > 0) {
       const existingRow = existingTx[0];
+      alreadyDeducted = Number(existingRow.is_quota_deducted) === 1;
       const finalStatus = existingRow.status === 'Lunas' || existingRow.status === 'paid' ? existingRow.status : nextStatus;
       await conn.execute(
         `UPDATE ticket_transactions
-         SET user_id = COALESCE(user_id, ?), customer_name = ?, customer_email = ?, quantity = ?, amount = ?, order_id = ?, payment_method = ?, status = ?, tier_id = ?, tier_name = ?, snap_token = ?, redirect_url = ?
+         SET user_id = COALESCE(user_id, ?), customer_name = ?, customer_email = ?, customer_phone = ?, quantity = ?, amount = ?, order_id = ?, payment_method = ?, status = ?, tier_id = COALESCE(tier_id, ?), tier_name = COALESCE(tier_name, ?), snap_token = ?, redirect_url = ?
          WHERE id = ?`,
         [
           resolvedUserId,
-          customer_name || '',
+          cleanName,
           cleanEmail,
+          cleanPhone,
           qty,
           lockedTotalAmount,
           cleanOrderId,
           savedPaymentMethod,
           finalStatus,
           null,
-          activeTier.tier_name,
+          selectedTierName,
           snapToken,
           snapUrl,
           existingRow.id,
@@ -581,25 +615,47 @@ export const bookEvent = async (req: Request, res: Response) => {
     } else {
       const [ttResult]: any = await conn.execute(
         `INSERT INTO ticket_transactions
-          (user_id, event_id, customer_name, customer_email, quantity, amount, order_id, payment_method, status, tier_id, tier_name, snap_token, redirect_url)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (user_id, event_id, customer_name, customer_email, customer_phone, quantity, amount, order_id, payment_method, status, tier_id, tier_name, snap_token, redirect_url, is_quota_deducted)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
         [
           resolvedUserId,
           id,
-          customer_name || '',
+          cleanName,
           cleanEmail,
+          cleanPhone,
           qty,
           lockedTotalAmount,
           cleanOrderId,
           savedPaymentMethod,
           nextStatus,
           null,
-          activeTier.tier_name,
+          selectedTierName,
           snapToken,
           snapUrl,
         ]
       );
       transactionId = ttResult.insertId;
+    }
+
+    // 5. Potong kuota secara idempoten (tepat 1x per transaksi)
+    if (!alreadyDeducted) {
+      await claimOrDeductTierQuotaOnce(conn, {
+        ticketTransactionId: transactionId,
+        orderId: cleanOrderId,
+        eventId: id,
+        tierId: null,
+        tierName: selectedTierName,
+        quantity: qty,
+      });
+    }
+
+    const [afterEvRows]: any = await conn.execute(
+      'SELECT booked_count, sold, status FROM events WHERE id = ? LIMIT 1',
+      [id]
+    );
+    if (afterEvRows && afterEvRows.length > 0) {
+      newBooked = Number(afterEvRows[0].booked_count ?? afterEvRows[0].sold ?? newBooked);
+      newStatus = afterEvRows[0].status || newStatus;
     }
 
     await conn.commit();
@@ -611,10 +667,19 @@ export const bookEvent = async (req: Request, res: Response) => {
 
     res.status(200).json({
       success: true,
-      message: `Berhasil memesan ${qty} tiket (${activeTier.tier_name}) untuk "${evTitle}".`,
+      message: `Berhasil memesan ${qty} tiket (${selectedTierName}) untuk "${evTitle}".`,
       data: {
         transaction_id: transactionId,
         order_id: cleanOrderId,
+        nama_pemesan: cleanName,
+        email_pemesan: cleanEmail,
+        no_whatsapp: cleanPhone,
+        customer_name: cleanName,
+        customer_email: cleanEmail,
+        customer_phone: cleanPhone,
+        jenis_tiket: selectedTierName,
+        tier_name: selectedTierName,
+        quantity: qty,
         amount: lockedTotalAmount,
         snap_token: snapToken,
         snap_url: snapUrl,
@@ -623,7 +688,7 @@ export const bookEvent = async (req: Request, res: Response) => {
       booked_count: newBooked,
       remaining_tickets: Math.max(0, activeTier.remaining - qty),
       active_tier: {
-        tier_name: activeTier.tier_name,
+        tier_name: selectedTierName,
         price: lockedUnitPrice,
         remaining: Math.max(0, activeTier.remaining - qty),
       },
@@ -631,6 +696,12 @@ export const bookEvent = async (req: Request, res: Response) => {
       is_available: newStatus !== 'Tiket Penuh',
       transaction_id: transactionId,
       order_id: cleanOrderId,
+      nama_pemesan: cleanName,
+      email_pemesan: cleanEmail,
+      no_whatsapp: cleanPhone,
+      jenis_tiket: selectedTierName,
+      tier_name: selectedTierName,
+      quantity: qty,
       amount: lockedTotalAmount,
       snap_token: snapToken,
       snap_url: snapUrl,
@@ -643,6 +714,85 @@ export const bookEvent = async (req: Request, res: Response) => {
     res.status(500).json({ message: 'Gagal memesan tiket: ' + (err.message || 'Server error.') });
   } finally {
     conn.release();
+  }
+};
+
+// GET /api/events/tickets/:orderId – Ambil detail transaksi tiket berdasarkan order_id atau kode tiket
+export const getEventTicketDetail = async (req: Request, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const rawOrderId = String(req.params.orderId || '').trim();
+    const cleanOrderId = rawOrderId.startsWith('#') ? rawOrderId.substring(1).trim() : rawOrderId;
+    if (!cleanOrderId) {
+      return res.status(400).json({ success: false, message: 'Order ID tiket wajib diisi.' });
+    }
+
+    const numericIdMatch = cleanOrderId.match(/^TKT-0*(\d+)$/i);
+    const numericId = numericIdMatch ? Number(numericIdMatch[1]) : (/^\d+$/.test(cleanOrderId) ? Number(cleanOrderId) : null);
+
+    let [rows]: any = await pool.execute(
+      `SELECT tt.*, e.title AS event_title, e.date AS event_date, e.time AS event_time,
+              e.location AS event_location, e.category AS event_category
+       FROM ticket_transactions tt
+       LEFT JOIN events e ON tt.event_id = e.id
+       WHERE tt.order_id = ? OR tt.order_id = ? ${numericId !== null ? 'OR tt.id = ?' : ''}
+       ORDER BY tt.id DESC
+       LIMIT 1`,
+      numericId !== null ? [rawOrderId, cleanOrderId, numericId] : [rawOrderId, cleanOrderId]
+    );
+
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Detail tiket tidak ditemukan.' });
+    }
+
+    let ticket: any = rows[0];
+    const stLower = String(ticket.status || '').trim().toLowerCase();
+    const pmLower = String(ticket.payment_method || '').trim().toLowerCase();
+    const isPendingStatus = ['menunggu pembayaran', 'pending', 'unpaid', ''].includes(stLower);
+    const isSnapPaymentMethod = pmLower === 'snap';
+    if ((isPendingStatus || isSnapPaymentMethod) && ticket.order_id) {
+      try {
+        await syncTicketStatusWithMidtrans(ticket);
+        const [refreshed]: any = await pool.execute(
+          `SELECT tt.*, e.title AS event_title, e.date AS event_date, e.time AS event_time,
+                  e.location AS event_location, e.category AS event_category
+           FROM ticket_transactions tt
+           LEFT JOIN events e ON tt.event_id = e.id
+           WHERE tt.id = ? LIMIT 1`,
+          [ticket.id]
+        );
+        if (refreshed && refreshed.length > 0) {
+          ticket = refreshed[0];
+        }
+      } catch (_) {}
+    }
+
+    const namaPemesan = (ticket.customer_name || '').toString();
+    const emailPemesan = (ticket.customer_email || '').toString();
+    const noWhatsapp = (ticket.customer_phone || '').toString();
+    const jenisTiket = (ticket.tier_name || 'Reguler').toString();
+    const quantity = Math.max(1, Number(ticket.quantity) || 1);
+
+    return res.json({
+      success: true,
+      data: {
+        ...ticket,
+        ticket_code: ticket.ticket_code || `#TKT-${String(ticket.id).padStart(4, '0')}`,
+        nama_pemesan: namaPemesan,
+        email_pemesan: emailPemesan,
+        no_whatsapp: noWhatsapp,
+        customer_name: namaPemesan,
+        customer_email: emailPemesan,
+        customer_phone: noWhatsapp,
+        jenis_tiket: jenisTiket,
+        tier_name: jenisTiket,
+        quantity,
+        schedule: [ticket.event_date, ticket.event_time].filter(Boolean).join(' ').trim(),
+      },
+    });
+  } catch (err: any) {
+    console.error('[getEventTicketDetail]', err);
+    return res.status(500).json({ success: false, message: 'Gagal mengambil detail tiket.' });
   }
 };
 
@@ -663,7 +813,7 @@ export const cancelEventTicket = async (req: Request, res: Response) => {
 
     const qty = Math.max(1, Number(ticket.quantity) || 1);
     if (ticket.event_id) {
-      await refundTierQuota(pool, ticket.tier_id ?? null, ticket.event_id, qty);
+      await refundQuotaIdempotent(pool, ticket);
     }
 
     await updateTicketTransactionStatus('Batal', orderId);
@@ -812,10 +962,14 @@ export function calculateEventTiers(event: any, totalSoldInput: number): Calcula
 export async function enrichEventWithPresaleInfo(event: any): Promise<any> {
   try {
     const [soldRows]: any = await pool.query(
-      `SELECT COALESCE(SUM(quantity), 0) AS total_sold
-       FROM ticket_transactions
-       WHERE event_id = ?
-         AND LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas')`,
+      `SELECT COALESCE(SUM(dedup.qty), 0) AS total_sold
+       FROM (
+         SELECT MAX(COALESCE(quantity, 1)) AS qty
+         FROM ticket_transactions
+         WHERE event_id = ?
+           AND LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas')
+         GROUP BY COALESCE(NULLIF(TRIM(order_id), ''), CONCAT('tt-', id))
+       ) AS dedup`,
       [event.id]
     );
     const totalSold = Math.max(0, Math.round(Number(soldRows?.[0]?.total_sold) || 0));
@@ -889,11 +1043,12 @@ export const createWorkshopProposal = async (req: Request, res: Response) => {
     if (req.file) {
       const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
       const host = req.get('host') || `localhost:${process.env.PORT || 5000}`;
-      uploadedImageUrl = `${protocol}://${host}/uploads/workshops/${req.file.filename}`;
+      const safeFilename = String(req.file.filename || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      uploadedImageUrl = normalizeUploadUrl(`${protocol}://${host}/uploads/workshops/${safeFilename}`);
     }
 
-    const finalImage = uploadedImageUrl || image || '';
-    const finalBannerImage = uploadedImageUrl || banner_image || image || '';
+    const finalImage = normalizeUploadUrl(String(uploadedImageUrl || image || ''));
+    const finalBannerImage = normalizeUploadUrl(String(uploadedImageUrl || banner_image || image || ''));
 
     const [result]: any = await pool.query(
       `INSERT INTO events

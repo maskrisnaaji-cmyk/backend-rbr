@@ -25,9 +25,12 @@ export const getAllOrdersQuery = async (sql: string, params: any[]) => {
 };
 
 export const getOrderByIdOrCode = async (id: any) => {
+  const raw = String(id || '').trim();
+  const clean = raw.startsWith('#') ? raw.substring(1).trim() : raw;
+  const rbrVariant = clean && !clean.toUpperCase().startsWith('RBR-') ? `RBR-${clean}` : clean;
   const [rows] = await pool.execute(
-    'SELECT * FROM orders WHERE id = ? OR order_code = ?',
-    [id, id]
+    'SELECT * FROM orders WHERE id = ? OR order_code = ? OR id = ? OR order_code = ? OR id = ? OR order_code = ?',
+    [raw, raw, clean, clean, rbrVariant, rbrVariant]
   );
   return rows as Order[];
 };

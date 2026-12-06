@@ -203,6 +203,8 @@ export async function initDb() {
   await ensureColumn(connection, 'event_presale_tiers', 'price', 'INT NOT NULL DEFAULT 0');
   await ensureColumn(connection, 'event_presale_tiers', 'quota', 'INT NOT NULL DEFAULT 50');
   await ensureColumn(connection, 'event_presale_tiers', 'sold', 'INT NOT NULL DEFAULT 0');
+  await ensureColumn(connection, 'event_presale_tiers', 'unclaimed_sold', 'INT NOT NULL DEFAULT 0');
+  await ensureColumn(connection, 'event_presale_tiers', 'last_sell_at', 'TIMESTAMP NULL');
   await ensureColumn(connection, 'event_presale_tiers', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
 
   // ─── TABEL 5: TICKET_TRANSACTIONS (Transaksi Pemesanan Tiket) ────────────────
@@ -225,11 +227,13 @@ export async function initDb() {
   `);
   await ensureColumn(connection, 'ticket_transactions', 'order_id', 'VARCHAR(100) NULL');
   await ensureColumn(connection, 'ticket_transactions', 'quantity', 'INT DEFAULT 1');
+  await ensureColumn(connection, 'ticket_transactions', 'customer_phone', 'VARCHAR(50) NULL');
   await ensureColumn(connection, 'ticket_transactions', 'snap_token', 'VARCHAR(255) NULL');
   await ensureColumn(connection, 'ticket_transactions', 'redirect_url', 'VARCHAR(500) NULL');
   await ensureColumn(connection, 'ticket_transactions', 'payment_method', 'VARCHAR(50) NULL');
   await ensureColumn(connection, 'ticket_transactions', 'tier_id', 'INT NULL');
   await ensureColumn(connection, 'ticket_transactions', 'tier_name', 'VARCHAR(50) NULL');
+  await ensureColumn(connection, 'ticket_transactions', 'is_quota_deducted', 'TINYINT(1) NOT NULL DEFAULT 0');
   try {
     await connection.query('ALTER TABLE ticket_transactions ADD COLUMN user_id INT NULL');
   } catch {}

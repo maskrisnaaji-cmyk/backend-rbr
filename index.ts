@@ -32,6 +32,7 @@ import dashboardRoutes from './routes/dashboardRoutes';
 import presaleRoutes from './routes/presaleRoutes';
 import tableRoutes from './routes/tableRoutes';
 import { initDb } from './init_db';
+import { ensureEnvironmentParity } from './config/db';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -167,6 +168,7 @@ app.use((err: any, req: any, res: Response, _next: NextFunction) => {
 // ════════════════════════════════════════════════════════════════
 if (require.main === module) {
   initDb()
+    .then(() => ensureEnvironmentParity())
     .then(() => {
       app.listen(PORT, () => {
         console.log(`🚀 Server berjalan di http://localhost:${PORT}`);

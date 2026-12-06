@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { RowDataPacket, ResultSetHeader } from 'mysql2';
 import pool from '../config/db';
+import { syncOrderStatusWithMidtrans } from './orderController';
 
 const toItems = (items: any): any[] => {
   if (Array.isArray(items)) return items;
@@ -52,7 +53,28 @@ const saveNotification = async (
 /** GET /api/kedai/orders */
 export const getOrders = async (_req: Request, res: Response) => {
   try {
-    const [rows] = await pool.query<RowDataPacket[]>('SELECT * FROM orders ORDER BY created_at DESC, id DESC');
+    let [rows] = await pool.query<RowDataPacket[]>('SELECT * FROM orders ORDER BY created_at DESC, id DESC');
+
+    // Sinkronkan order yang masih pending ke Midtrans Status API (aman untuk order tunai)
+    try {
+      const pendingOrders = rows
+        .filter((r) => {
+          const ps = String(r.payment_status || 'UNPAID').trim().toUpperCase();
+          const st = String(r.status || '').trim().toLowerCase();
+          return ['UNPAID', 'PENDING', ''].includes(ps) && !['batal', 'selesai', 'completed', 'done'].includes(st);
+        })
+        .slice(0, 20);
+      if (pendingOrders.length > 0) {
+        const results = await Promise.all(pendingOrders.map((o) => syncOrderStatusWithMidtrans(o)));
+        if (results.some((r) => r.updatedToPaid)) {
+          const [refreshed] = await pool.query<RowDataPacket[]>('SELECT * FROM orders ORDER BY created_at DESC, id DESC');
+          rows = refreshed;
+        }
+      }
+    } catch (syncErr: any) {
+      console.warn('[kedai:getOrders] Midtrans sync skipped:', syncErr?.message || syncErr);
+    }
+
     res.json({ success: true, data: rows.map(mapOrder) });
   } catch (err) {
     console.error('[kedai:getOrders]', err);

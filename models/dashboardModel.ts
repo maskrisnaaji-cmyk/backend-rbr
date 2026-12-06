@@ -185,7 +185,7 @@ export async function getDashboardKPIs(): Promise<DashboardKPIs> {
     growthPercentage = 100;
   }
 
-  // B. Tiket Terjual & Omset Tiket Lunas (dari ticket_transactions berstatus lunas)
+  // B. Tiket Terjual & Omset Tiket Lunas (dideduplikasi per order_id agar SUM(quantity) tidak terlipat ganda)
   let totalTicketsSold = 0;
   let totalOmsetTiket = 0;
   let activeEventsCount = 0;
@@ -193,10 +193,17 @@ export async function getDashboardKPIs(): Promise<DashboardKPIs> {
   try {
     const [ttRows]: any = await pool.query(`
       SELECT
-        COALESCE(SUM(quantity), 0) AS total_sold,
-        COALESCE(SUM(amount), 0) AS total_revenue
-      FROM ticket_transactions
-      WHERE LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}
+        COALESCE(SUM(dedup.qty), 0) AS total_sold,
+        COALESCE(SUM(dedup.amt), 0) AS total_revenue
+      FROM (
+        SELECT
+          COALESCE(NULLIF(TRIM(order_id), ''), CONCAT('tt-', id)) AS tx_key,
+          MAX(COALESCE(quantity, 1)) AS qty,
+          MAX(COALESCE(amount, 0)) AS amt
+        FROM ticket_transactions
+        WHERE LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}
+        GROUP BY COALESCE(NULLIF(TRIM(order_id), ''), CONCAT('tt-', id))
+      ) AS dedup
     `);
     if (ttRows && ttRows.length > 0) {
       totalTicketsSold = toSafeAmount(ttRows[0].total_sold);
@@ -358,19 +365,27 @@ async function fetchBucketOmset(
 
   try {
     const [tRows]: any = await pool.query(
-      `SELECT COALESCE(SUM(amount), 0) AS omset 
-       FROM ticket_transactions 
-       WHERE ${whereClause}
-         AND LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}`,
+      `SELECT COALESCE(SUM(dedup.amt), 0) AS omset
+       FROM (
+         SELECT MAX(COALESCE(amount, 0)) AS amt
+         FROM ticket_transactions
+         WHERE ${whereClause}
+           AND LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}
+         GROUP BY COALESCE(NULLIF(TRIM(order_id), ''), CONCAT('tt-', id))
+       ) AS dedup`,
       params
     );
     eventOmset = toSafeAmount(tRows?.[0]?.omset);
 
     const [txRows]: any = await pool.query(
-      `SELECT COALESCE(SUM(gross_amount), 0) AS omset 
-       FROM transactions 
-       WHERE order_type = 'ticket' AND ${whereClause}
-         AND LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}`,
+      `SELECT COALESCE(SUM(dedup.amt), 0) AS omset
+       FROM (
+         SELECT MAX(COALESCE(gross_amount, 0)) AS amt
+         FROM transactions
+         WHERE order_type = 'ticket' AND ${whereClause}
+           AND LOWER(COALESCE(status, '')) IN ${PAID_TICKET_STATUS_SQL}
+         GROUP BY COALESCE(NULLIF(TRIM(order_id), ''), CONCAT('tx-', id))
+       ) AS dedup`,
       params
     );
     eventOmset = Math.max(eventOmset, toSafeAmount(txRows?.[0]?.omset));

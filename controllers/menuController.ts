@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import pool from '../config/db';
+import { normalizeUploadUrl } from '../middleware/uploadMiddleware';
 import {
   getAllMenusQuery,
   getMenuById as getMenuByIdModel,
@@ -97,6 +98,8 @@ export const createMenu = async (req: Request, res: Response) => {
     }
     const finalStatus = availableBool ? 'Tersedia' : 'Habis';
 
+    const normalizedImage = image ? normalizeUploadUrl(String(image)) : '';
+
     let result: any;
     try {
       result = await insertMenuWithAvailability(
@@ -104,7 +107,7 @@ export const createMenu = async (req: Request, res: Response) => {
         category || 'Kopi Nusantara',
         Number(price) || 0,
         description || '',
-        image || '',
+        normalizedImage,
         finalStatus,
         availableBool ? 1 : 0
       );
@@ -115,7 +118,7 @@ export const createMenu = async (req: Request, res: Response) => {
           category || 'Kopi Nusantara',
           Number(price) || 0,
           description || '',
-          image || '',
+          normalizedImage,
           finalStatus
         );
       } else {
@@ -166,13 +169,15 @@ export const updateMenu = async (req: Request, res: Response) => {
       nextStatus = current.status || (nextAvailable ? 'Tersedia' : 'Habis');
     }
 
+    const nextImage = image !== undefined ? normalizeUploadUrl(String(image)) : current.image;
+
     try {
       await updateMenuWithAvailability(
         name !== undefined ? name : current.name,
         category !== undefined ? category : current.category,
         price !== undefined ? Number(price) : current.price,
         description !== undefined ? description : current.description,
-        image !== undefined ? image : current.image,
+        nextImage,
         nextStatus,
         nextAvailable ? 1 : 0,
         id
@@ -184,7 +189,7 @@ export const updateMenu = async (req: Request, res: Response) => {
           category !== undefined ? category : current.category,
           price !== undefined ? Number(price) : current.price,
           description !== undefined ? description : current.description,
-          image !== undefined ? image : current.image,
+          nextImage,
           nextStatus,
           id
         );

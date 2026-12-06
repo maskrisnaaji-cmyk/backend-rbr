@@ -4,6 +4,7 @@ import { updateBookCover } from '../models/bookModel';
 import { updateEventBannerAndImage } from '../models/eventModel';
 import { updateMenuImage } from '../models/menuModel';
 import { updateTicketTransactionProof } from '../models/transactionModel';
+import { normalizeUploadUrl } from '../middleware/uploadMiddleware';
 
 export const MAX_FILE_SIZE = 5 * 1024 * 1024;
 export const ALLOWED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
@@ -30,16 +31,17 @@ export const validateUploadTarget = (req: Request) => {
 
 export const persistUploadedUrl = async ({ entity, entityId, url }: { entity: string | null; entityId: any; url: string }) => {
   if (!entity) return;
+  const safeUrl = normalizeUploadUrl(url);
 
   if (entity === 'book') {
     if (entityId) {
-      await updateBookCover(url, entityId).catch(() => {});
+      await updateBookCover(safeUrl, entityId).catch(() => {});
     }
     return;
   }
 
   if (entity === 'event') {
-    const result = await updateEventBannerAndImage(url, entityId);
+    const result = await updateEventBannerAndImage(safeUrl, entityId);
     if (result.affectedRows === 0) {
       const error: any = new Error('Event tidak ditemukan.');
       error.statusCode = 404;
@@ -49,7 +51,7 @@ export const persistUploadedUrl = async ({ entity, entityId, url }: { entity: st
   }
 
   if (entity === 'menu') {
-    const result = await updateMenuImage(url, entityId);
+    const result = await updateMenuImage(safeUrl, entityId);
     if (result.affectedRows === 0) {
       const error: any = new Error('Menu tidak ditemukan.');
       error.statusCode = 404;
@@ -58,7 +60,7 @@ export const persistUploadedUrl = async ({ entity, entityId, url }: { entity: st
     return;
   }
 
-  const result = await updateTicketTransactionProof(url, entityId);
+  const result = await updateTicketTransactionProof(safeUrl, entityId);
   if (result.affectedRows === 0) {
     const error: any = new Error('Transaksi tiket tidak ditemukan.');
     error.statusCode = 404;

@@ -10,7 +10,7 @@ import {
 import { createUserNotification } from '../models/notificationModel';
 import { AuthRequest, extractUserId } from '../middleware/authMiddleware';
 import { normalizeTableNumber, occupyTableForOrder, releaseTableIfNoActiveOrders } from '../models/tableModel';
-import { formatMidtransPaymentMethod } from './paymentController';
+import { fetchMidtransStatusFromApi, formatMidtransPaymentMethod } from './paymentController';
 
 const CASH_PAYMENT_METHODS = [
   'cash',
@@ -89,7 +89,7 @@ export function normalizeItems(items: any): any[] {
 /**
  * Format data order dari database ke response JSON standar
  */
-export function formatOrderRow(row: any) {
+export function formatOrderRow(row: any, txRow?: any) {
   if (!row) return null;
 
   let itemsArr: any[] = [];
@@ -98,18 +98,24 @@ export function formatOrderRow(row: any) {
       const parsed = JSON.parse(row.items);
       if (Array.isArray(parsed)) {
         itemsArr = parsed;
+      } else if (typeof row.items_json === 'string' && row.items_json.trim()) {
+        const parsedJson = JSON.parse(row.items_json);
+        itemsArr = Array.isArray(parsedJson) ? parsedJson : normalizeItems(row.items);
       } else {
         itemsArr = normalizeItems(row.items);
       }
     } else if (Array.isArray(row.items)) {
       itemsArr = row.items;
+    } else if (typeof row.items_json === 'string' && row.items_json.trim()) {
+      const parsedJson = JSON.parse(row.items_json);
+      itemsArr = Array.isArray(parsedJson) ? parsedJson : [];
     }
   } catch (_) {
-    itemsArr = normalizeItems(row.items);
+    itemsArr = normalizeItems(row.items_json || row.items);
   }
 
   const itemsSummary = itemsArr.length > 0
-    ? itemsArr.map((i: any) => `${i.qty || 1}x ${i.name}`).join(', ')
+    ? itemsArr.map((i: any) => `${i.qty || i.quantity || 1}x ${i.name}`).join(', ')
     : (typeof row.items === 'string' ? row.items : '');
 
   const totalPrice = Number(row.total_price) ||
@@ -121,17 +127,48 @@ export function formatOrderRow(row: any) {
     ? new Date(row.expired_at)
     : (createdAt ? new Date(createdAt.getTime() + 30 * 60 * 1000) : null);
 
-  const isPaid = (row.payment_status || 'UNPAID').toUpperCase() === 'PAID';
+  const rawPaymentStatus = String(row.payment_status || 'UNPAID').trim().toUpperCase();
+  const rawTxStatus = String(
+    txRow?.transaction_status || row.midtrans_status || row.transaction_status || ''
+  ).trim().toLowerCase();
+  const rawTxLocalStatus = String(txRow?.status || '').trim().toLowerCase();
+
+  const isPaid =
+    ['PAID', 'SETTLEMENT', 'CAPTURE', 'LUNAS'].includes(rawPaymentStatus) ||
+    ['settlement', 'capture', 'paid', 'lunas'].includes(rawTxStatus) ||
+    ['paid', 'settlement', 'lunas'].includes(rawTxLocalStatus);
+  const isCancelled =
+    !isPaid &&
+    (['CANCEL', 'CANCELLED', 'DENY', 'FAILED'].includes(rawPaymentStatus) ||
+      ['cancel', 'deny', 'failed'].includes(rawTxStatus));
   const isCash = isCashPaymentMethod(row.payment_method);
-  const isExpired = !isPaid && !isCash && expiredAt ? now.getTime() > expiredAt.getTime() : false;
-  const remainingSeconds = !isPaid && expiredAt && !isExpired
+  const isExpired =
+    !isPaid &&
+    !isCancelled &&
+    !isCash &&
+    (['EXPIRE', 'EXPIRED'].includes(rawPaymentStatus) ||
+      rawTxStatus === 'expire' ||
+      (expiredAt ? now.getTime() > expiredAt.getTime() : false));
+  const remainingSeconds = !isPaid && !isCancelled && expiredAt && !isExpired
     ? Math.max(0, Math.floor((expiredAt.getTime() - now.getTime()) / 1000))
     : 0;
 
-  let paymentStatus = (row.payment_status || 'UNPAID').toUpperCase();
-  if (isExpired && paymentStatus === 'UNPAID') {
+  let paymentStatus = 'UNPAID';
+  if (isPaid) {
+    paymentStatus = 'PAID';
+  } else if (isExpired) {
     paymentStatus = 'EXPIRED';
+  } else if (isCancelled) {
+    paymentStatus = 'CANCELLED';
   }
+
+  const midtransStatus = isPaid
+    ? (rawTxStatus === 'capture' ? 'capture' : 'settlement')
+    : isExpired
+      ? 'expire'
+      : isCancelled
+        ? (rawTxStatus || 'cancel')
+        : (rawTxStatus || 'pending');
 
   const rawStatusLower = String(row.status || '').trim().toLowerCase();
   const rawOrderStatusLower = String(row.order_status || '').trim().toLowerCase();
@@ -166,10 +203,13 @@ export function formatOrderRow(row: any) {
     items_summary: itemsSummary,         // ringkasan string ramah UI
     total_price: totalPrice,
     total: row.total || `Rp ${totalPrice.toLocaleString('id-ID')}`,
-    payment_status: paymentStatus,       // 'UNPAID' | 'PAID' | 'EXPIRED'
+    payment_status: paymentStatus,       // 'UNPAID' | 'PAID' | 'EXPIRED' | 'CANCELLED'
+    midtrans_status: midtransStatus,     // 'pending' | 'settlement' | 'capture' | 'expire' | 'cancel'
+    transaction_status: midtransStatus,  // alias status pembayaran transaksi
+    is_paid: isPaid,
     order_status: orderStatus,           // 'Menunggu' | 'Disiapkan' | 'Selesai' | 'Batal (Kedaluwarsa)'
     status: normalizedStatus,            // 'menunggu' | 'disiapkan' | 'diantar' | 'siap_diambil' | 'selesai' | 'batal'
-    payment_method: row.payment_method || 'Kasir',
+    payment_method: row.payment_method || txRow?.payment_method || 'Kasir',
     time: row.time || 'Baru saja',
     created_at: createdAt ? createdAt.toISOString() : null,
     expired_at: expiredAt ? expiredAt.toISOString() : null,
@@ -188,6 +228,22 @@ export function formatOrderRow(row: any) {
 export const getAllOrders = async (req: Request, res: Response) => {
   try {
     await autoExpireKedaiOrders();
+
+    // Sinkronkan order kedai yang masih pending ke Midtrans Status API (aman tanpa ngrok)
+    try {
+      const [pendingRows]: any = await pool.query(
+        `SELECT * FROM orders
+         WHERE UPPER(COALESCE(payment_status, 'UNPAID')) IN ('UNPAID', 'PENDING', '')
+           AND LOWER(COALESCE(status, '')) NOT IN ('batal', 'selesai', 'completed', 'done')
+         ORDER BY created_at DESC, id DESC
+         LIMIT 20`
+      );
+      if (Array.isArray(pendingRows) && pendingRows.length > 0) {
+        await Promise.all(pendingRows.map((row: any) => syncOrderStatusWithMidtrans(row)));
+      }
+    } catch (syncErr: any) {
+      console.warn('[getAllOrders] Midtrans sync skipped:', syncErr?.message || syncErr);
+    }
 
     const { status, all, payment_status } = req.query as { status?: string; all?: string; payment_status?: string };
 
@@ -251,67 +307,52 @@ interface MidtransSyncResult {
  * masih berstatus pending/UNPAID dan bukan metode pembayaran tunai di kasir.
  * Dibungkus try-catch agar kegagalan Midtrans atau order tunai tidak memicu HTTP 500.
  */
-async function syncOrderStatusWithMidtrans(orderRow: any): Promise<MidtransSyncResult> {
+export async function syncOrderStatusWithMidtrans(orderRow: any): Promise<MidtransSyncResult> {
   if (!orderRow) {
     return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
   }
 
   const localPaymentStatus = String(orderRow.payment_status || 'UNPAID').trim().toUpperCase();
   const localStatus = String(orderRow.status || '').trim().toLowerCase();
-  const isAlreadyPaid = ['PAID', 'SETTLEMENT', 'LUNAS'].includes(localPaymentStatus);
+  const isAlreadyPaid = ['PAID', 'SETTLEMENT', 'CAPTURE', 'LUNAS'].includes(localPaymentStatus);
 
   if (isAlreadyPaid) {
     return { transactionStatus: 'settlement', midtransChecked: false, updatedToPaid: false };
   }
 
-  const isPendingLocal = ['UNPAID', 'PENDING', ''].includes(localPaymentStatus) || localStatus === 'pending';
-  const midtransOrderId = String(orderRow.midtrans_order_id || orderRow.order_code || orderRow.id || '').trim();
-
-  if (!isPendingLocal || isCashPaymentMethod(orderRow.payment_method) || !midtransOrderId) {
+  if (localPaymentStatus === 'EXPIRED' || ['batal', 'selesai', 'completed', 'done'].includes(localStatus)) {
     return {
-      transactionStatus: localPaymentStatus === 'EXPIRED' ? 'expire' : 'pending',
+      transactionStatus: localPaymentStatus === 'EXPIRED' ? 'expire' : localStatus,
       midtransChecked: false,
       updatedToPaid: false,
     };
   }
 
-  const serverKey = process.env.MIDTRANS_SERVER_KEY || 'SB-Mid-server-cNRPfg50s3Xc.ZQuesNEDHdv';
-  if (!serverKey) {
-    return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
+  const isPendingLocal = ['UNPAID', 'PENDING', ''].includes(localPaymentStatus) || localStatus === 'pending';
+  const midtransOrderId = String(orderRow.midtrans_order_id || orderRow.order_code || orderRow.id || '').trim();
+
+  if (!isPendingLocal || !midtransOrderId) {
+    return {
+      transactionStatus: 'pending',
+      midtransChecked: false,
+      updatedToPaid: false,
+    };
   }
 
   try {
-    const encodedAuth = Buffer.from(`${serverKey}:`).toString('base64');
-    const isProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true';
-    const midtransOrigin = isProduction
-      ? 'https://api.midtrans.com'
-      : 'https://api.sandbox.midtrans.com';
-
-    const statusResponse = await fetch(
-      `${midtransOrigin}/v2/${encodeURIComponent(midtransOrderId)}/status`,
-      {
-        headers: { Authorization: `Basic ${encodedAuth}`, Accept: 'application/json' },
-        signal: typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function'
-          ? (AbortSignal as any).timeout(5000)
-          : undefined,
-      }
-    );
-
-    if (!statusResponse.ok) {
-      return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
-    }
-
-    const midtransStatus: any = await statusResponse.json();
-    if (String(midtransStatus?.status_code || '') === '404') {
+    const midtransStatus = await fetchMidtransStatusFromApi(midtransOrderId);
+    if (!midtransStatus) {
       return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
     }
 
     const transactionStatus = String(midtransStatus.transaction_status || '').toLowerCase();
     const fraudStatus = String(midtransStatus.fraud_status || '').toLowerCase();
     const targetId = orderRow.id;
+    const formattedPaymentMethod = midtransStatus?.payment_type
+      ? formatMidtransPaymentMethod(midtransStatus)
+      : null;
 
-    if (midtransStatus?.payment_type) {
-      const formattedPaymentMethod = formatMidtransPaymentMethod(midtransStatus);
+    if (formattedPaymentMethod) {
       try {
         await pool.execute(
           'UPDATE orders SET payment_method = ?, updated_at = NOW() WHERE id = ? OR order_code = ?',
@@ -325,20 +366,42 @@ async function syncOrderStatusWithMidtrans(orderRow: any): Promise<MidtransSyncR
       (transactionStatus === 'capture' && fraudStatus !== 'deny');
 
     if (isPaid) {
+      const nextPaymentMethod =
+        formattedPaymentMethod && formattedPaymentMethod !== 'Midtrans'
+          ? formattedPaymentMethod
+          : (isCashPaymentMethod(orderRow.payment_method)
+            ? 'Midtrans'
+            : (orderRow.payment_method || 'Midtrans'));
+
       const [updateOrderRes]: any = await pool.execute(
         `UPDATE orders
          SET payment_status = 'PAID',
              order_status = 'Disiapkan',
              status = 'disiapkan',
+             payment_method = ?,
              updated_at = NOW()
          WHERE (id = ? OR order_code = ?) AND payment_status != 'PAID'`,
-        [targetId, midtransOrderId]
+        [nextPaymentMethod, targetId, midtransOrderId]
       );
 
       try {
         await pool.execute(
-          "UPDATE transactions SET status = 'paid', transaction_status = ?, updated_at = NOW() WHERE order_id IN (?, ?)",
-          [transactionStatus === 'capture' ? 'capture' : 'settlement', targetId, midtransOrderId]
+          `UPDATE transactions
+           SET status = 'paid',
+               transaction_status = ?,
+               payment_method = COALESCE(?, payment_method),
+               payment_type = COALESCE(?, payment_type),
+               payment_response = ?,
+               updated_at = NOW()
+           WHERE order_id IN (?, ?)`,
+          [
+            transactionStatus === 'capture' ? 'capture' : 'settlement',
+            nextPaymentMethod,
+            midtransStatus?.payment_type || null,
+            JSON.stringify(midtransStatus),
+            targetId,
+            midtransOrderId,
+          ]
         );
       } catch (_) {}
 
@@ -374,6 +437,7 @@ async function syncOrderStatusWithMidtrans(orderRow: any): Promise<MidtransSyncR
  */
 export const getOrderById = async (req: Request, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const { id } = req.params;
     const rows = await getOrderByIdOrCode(id);
 
@@ -384,12 +448,45 @@ export const getOrderById = async (req: Request, res: Response) => {
     await syncOrderStatusWithMidtrans(rows[0]);
     await autoExpireKedaiOrders();
 
-    const updatedRows = await getOrderByIdOrCode(id);
-    const latestOrder = updatedRows && updatedRows.length > 0 ? updatedRows[0] : rows[0];
+    let updatedRows = await getOrderByIdOrCode(id);
+    let latestOrder: any = updatedRows && updatedRows.length > 0 ? updatedRows[0] : rows[0];
+
+    let txRow: any = null;
+    try {
+      const orderIdCandidates = [latestOrder.id, latestOrder.order_code || latestOrder.id];
+      const [txRows]: any = await pool.execute(
+        'SELECT status, transaction_status, payment_method, payment_type FROM transactions WHERE order_id IN (?, ?) ORDER BY id DESC LIMIT 1',
+        orderIdCandidates
+      );
+      if (Array.isArray(txRows) && txRows.length > 0) {
+        txRow = txRows[0];
+        const txPaid =
+          ['paid', 'settlement', 'lunas'].includes(String(txRow.status || '').toLowerCase()) ||
+          ['settlement', 'capture', 'paid', 'lunas'].includes(String(txRow.transaction_status || '').toLowerCase());
+        const orderAlreadyPaid = ['PAID', 'SETTLEMENT', 'CAPTURE', 'LUNAS'].includes(
+          String(latestOrder.payment_status || '').toUpperCase()
+        );
+        if (txPaid && !orderAlreadyPaid) {
+          await pool.execute(
+            `UPDATE orders
+             SET payment_status = 'PAID',
+                 order_status = CASE WHEN LOWER(COALESCE(status, '')) = 'menunggu' THEN 'Disiapkan' ELSE order_status END,
+                 status = CASE WHEN LOWER(COALESCE(status, '')) = 'menunggu' THEN 'disiapkan' ELSE status END,
+                 updated_at = NOW()
+             WHERE id = ?`,
+            [latestOrder.id]
+          );
+          updatedRows = await getOrderByIdOrCode(id);
+          if (updatedRows && updatedRows.length > 0) {
+            latestOrder = updatedRows[0];
+          }
+        }
+      }
+    } catch (_) {}
 
     res.json({
       success: true,
-      data: formatOrderRow(latestOrder),
+      data: formatOrderRow(latestOrder, txRow),
     });
   } catch (err) {
     console.error('[getOrderById]', err);

@@ -45,12 +45,33 @@ const pdfMulter = multer({
 });
 
 /**
+ * Normalisasi path/URL upload agar selalu memakai forward slash ('/')
+ * dan konsisten lintas OS (Windows/macOS/Linux).
+ */
+export const normalizeUploadUrl = (value: string): string => {
+  if (!value) return value;
+  const posix = value.replace(/\\/g, '/');
+  if (/^https?:\/\//i.test(posix)) {
+    return posix;
+  }
+  const uploadsIdx = posix.toLowerCase().indexOf('/uploads/');
+  if (uploadsIdx !== -1) {
+    return posix.slice(uploadsIdx);
+  }
+  if (/^uploads\//i.test(posix)) {
+    return `/${posix}`;
+  }
+  return posix;
+};
+
+/**
  * Helper untuk menyusun URL publik lengkap untuk file E-Faksimili yang diunggah
  */
 export const getPublicEfaksimiliUrl = (req: Request, filename: string): string => {
   const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
   const host = req.get('host') || `localhost:${process.env.PORT || 5000}`;
-  return `${protocol}://${host}/uploads/efaksimili/${filename}`;
+  const safeFilename = String(filename || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  return normalizeUploadUrl(`${protocol}://${host}/uploads/efaksimili/${safeFilename}`);
 };
 
 /**

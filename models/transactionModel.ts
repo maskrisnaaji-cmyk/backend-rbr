@@ -30,8 +30,11 @@ export interface TicketTransaction {
   event_id?: number | null;
   tier_id?: number | null;
   tier_name?: string | null;
+  is_quota_deducted?: number | boolean;
+  user_id?: number | null;
   customer_name?: string | null;
   customer_email?: string | null;
+  customer_phone?: string | null;
   quantity?: number;
   amount: number;
   status: string;
@@ -79,13 +82,14 @@ export const createTransaction = async (
   itemsJson: string,
   expiredAt: Date | string | null = null,
   billerCode: string | null = null,
-  billKey: string | null = null
+  billKey: string | null = null,
+  customerPhone: string | null = null
 ) => {
   try {
     const [result] = await pool.execute(
       `INSERT INTO transactions 
-        (order_id, payment_type, payment_method, gross_amount, status, transaction_status, va_number, bank, qr_string, qr_url, customer_name, customer_email, order_type, items_json, expired_at, biller_code, bill_key)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (order_id, payment_type, payment_method, gross_amount, status, transaction_status, va_number, bank, qr_string, qr_url, customer_name, customer_email, customer_phone, order_type, items_json, expired_at, biller_code, bill_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         orderId,
         paymentType,
@@ -99,6 +103,7 @@ export const createTransaction = async (
         qrUrl,
         customerName,
         customerEmail,
+        customerPhone,
         orderType,
         itemsJson,
         expiredAt,
@@ -147,12 +152,14 @@ export const createTicketTransaction = async (
   orderId: string,
   paymentMethod: string,
   tierId?: number | null,
-  tierName?: string | null
+  tierName?: string | null,
+  customerPhone: string = '',
+  userId: number | string | null = null
 ) => {
   let existing: any[] = [];
   if (orderId && customerEmail) {
     const [rows]: any = await pool.execute(
-      `SELECT id, status FROM ticket_transactions
+      `SELECT id, status, COALESCE(is_quota_deducted, 0) AS is_quota_deducted FROM ticket_transactions
        WHERE order_id = ?
           OR (customer_email = ? AND event_id = ? AND status IN ('Menunggu Pembayaran', 'Lunas', 'pending', 'paid') AND created_at >= NOW() - INTERVAL 30 SECOND)
        ORDER BY id DESC LIMIT 1`,
@@ -161,7 +168,7 @@ export const createTicketTransaction = async (
     existing = rows || [];
   } else if (orderId) {
     const [rows]: any = await pool.execute(
-      'SELECT id, status FROM ticket_transactions WHERE order_id = ? LIMIT 1',
+      'SELECT id, status, COALESCE(is_quota_deducted, 0) AS is_quota_deducted FROM ticket_transactions WHERE order_id = ? LIMIT 1',
       [orderId]
     );
     existing = rows || [];
@@ -172,11 +179,13 @@ export const createTicketTransaction = async (
     const nextStatus = existingRow.status === 'Lunas' || existingRow.status === 'paid' ? existingRow.status : status;
     await pool.execute(
       `UPDATE ticket_transactions
-       SET customer_name = ?, customer_email = ?, quantity = ?, amount = ?, status = ?, order_id = ?, payment_method = ?, tier_id = ?, tier_name = ?
+       SET user_id = COALESCE(user_id, ?), customer_name = ?, customer_email = ?, customer_phone = ?, quantity = ?, amount = ?, status = ?, order_id = ?, payment_method = ?, tier_id = COALESCE(tier_id, ?), tier_name = COALESCE(tier_name, ?)
        WHERE id = ?`,
       [
+        userId || null,
         customerName,
         customerEmail,
+        customerPhone,
         quantity,
         amount,
         nextStatus,
@@ -187,17 +196,24 @@ export const createTicketTransaction = async (
         existingRow.id,
       ]
     );
-    return { affectedRows: 1, insertId: existingRow.id, alreadyExists: true };
+    return {
+      affectedRows: 1,
+      insertId: existingRow.id,
+      alreadyExists: true,
+      isQuotaDeducted: Number(existingRow.is_quota_deducted) === 1,
+    };
   }
 
   const [result] = await pool.execute(
     `INSERT INTO ticket_transactions
-      (event_id, customer_name, customer_email, quantity, amount, status, order_id, payment_method, tier_id, tier_name)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (user_id, event_id, customer_name, customer_email, customer_phone, quantity, amount, status, order_id, payment_method, tier_id, tier_name, is_quota_deducted)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
     [
+      userId || null,
       eventId,
       customerName,
       customerEmail,
+      customerPhone,
       quantity,
       amount,
       status,
@@ -207,7 +223,7 @@ export const createTicketTransaction = async (
       tierName || null,
     ]
   );
-  return result as any;
+  return { ...(result as any), alreadyExists: false, isQuotaDeducted: false };
 };
 
 export const updateTransactionSettlement = async (statusResponse: any, orderId: any) => {
@@ -257,7 +273,7 @@ export const updateTicketTransactionStatus = async (ticketStatus: string, orderI
 
 export const getTicketTransactionByOrderId = async (orderId: any) => {
   const [rows] = await pool.execute(
-    'SELECT id, event_id, quantity, tier_id, tier_name, status, amount, customer_email, customer_name FROM ticket_transactions WHERE order_id = ? LIMIT 1',
+    'SELECT id, user_id, order_id, event_id, quantity, tier_id, tier_name, status, payment_method, COALESCE(is_quota_deducted, 0) AS is_quota_deducted, amount, customer_email, customer_name, customer_phone, created_at FROM ticket_transactions WHERE order_id = ? LIMIT 1',
     [orderId]
   );
   return rows as TicketTransaction[];

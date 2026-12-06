@@ -13,7 +13,12 @@ import {
 import { getCouponByCode } from '../models/couponModel';
 import { getUserById, getUserByEmail } from '../models/userModel';
 import { createUserNotification } from '../models/notificationModel';
-import { getEventTiersWithActive, refundTierQuota } from '../models/presaleModel';
+import {
+  getEventTiersWithActive,
+  findUnclaimedSoldTier,
+  claimOrDeductTierQuotaOnce,
+  refundQuotaIdempotent,
+} from '../models/presaleModel';
 import { calculateEventTiers } from './eventController';
 
 const midtransClient = require('midtrans-client');
@@ -182,6 +187,11 @@ export const createCharge = async (req: Request, res: Response) => {
       customer_name,
       customer_email,
       customer_phone,
+      nama_pemesan,
+      email_pemesan,
+      no_whatsapp,
+      jenis_tiket,
+      tier_name,
       payment_type, // 'qris' atau 'bank_transfer'
       bank,         // 'bca', 'bni', 'bri', 'mandiri', 'permata'
       order_type,   // 'kedai' atau 'ticket'
@@ -191,6 +201,19 @@ export const createCharge = async (req: Request, res: Response) => {
       promo_code,
       user_id,
     } = req.body;
+
+    const resolvedBuyerName = String(nama_pemesan ?? customer_name ?? req.body.name ?? '').trim();
+    const resolvedBuyerEmail = String(email_pemesan ?? customer_email ?? req.body.email ?? '').trim();
+    const rawBuyerPhone = String(no_whatsapp ?? customer_phone ?? req.body.phone ?? req.body.whatsapp ?? '').trim();
+    const resolvedBuyerPhone = rawBuyerPhone === '081234567890' ? '' : rawBuyerPhone;
+    const requestedTicketType = String(jenis_tiket ?? tier_name ?? '').trim();
+    let resolvedTicketUserId: number | null = (req as any).user?.id || user_id || req.body.userId || null;
+    if (!resolvedTicketUserId && resolvedBuyerEmail) {
+      try {
+        const u = await getUserByEmail(resolvedBuyerEmail);
+        if (u && u.length > 0) resolvedTicketUserId = Number(u[0].id) || null;
+      } catch (_) {}
+    }
 
     // ── Validasi & Kunci Tier Aktif Otomatis untuk Tiket Acara / Event ────────
     let activeTierInfo: any = null;
@@ -223,49 +246,65 @@ export const createCharge = async (req: Request, res: Response) => {
       }
 
       const [soldRows]: any = await pool.query(
-        `SELECT COALESCE(SUM(quantity), 0) AS total_sold
-         FROM ticket_transactions
-         WHERE event_id = ?
-           AND LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas')`,
+        `SELECT COALESCE(SUM(dedup.qty), 0) AS total_sold
+         FROM (
+           SELECT MAX(COALESCE(quantity, 1)) AS qty
+           FROM ticket_transactions
+           WHERE event_id = ?
+             AND LOWER(COALESCE(status, '')) IN ('paid', 'settlement', 'capture', 'lunas')
+           GROUP BY COALESCE(NULLIF(TRIM(order_id), ''), CONCAT('tt-', id))
+         ) AS dedup`,
         [evId]
       );
       const totalSold = Math.max(0, Math.round(Number(soldRows?.[0]?.total_sold) || 0));
+      const reservedTier = await findUnclaimedSoldTier(pool, evId, ticketQty);
       const tierState = calculateEventTiers(evRows[0], totalSold);
 
-      if (tierState.is_sold_out || !tierState.active_tier) {
-        return res.status(400).json({
-          success: false,
-          message: 'Semua tiket presale dan reguler untuk acara ini sudah habis (Sold Out).',
-          all_soldout: true,
-        });
-      }
+      if (reservedTier) {
+        activeTierInfo = {
+          id: reservedTier.id,
+          tier_name: reservedTier.tier_name,
+          price: reservedTier.price,
+          remaining: reservedTier.remaining,
+        };
+        baseAmount = reservedTier.price * ticketQty;
+      } else {
+        if (tierState.is_sold_out || !tierState.active_tier) {
+          return res.status(400).json({
+            success: false,
+            message: 'Semua tiket presale dan reguler untuk acara ini sudah habis (Sold Out).',
+            all_soldout: true,
+          });
+        }
 
-      const activeTier = tierState.active_tier;
-      if (ticketQty > activeTier.remaining) {
-        return res.status(400).json({
-          success: false,
-          message: `Jumlah tiket yang dipesan (${ticketQty}) melebihi sisa kuota tier aktif "${activeTier.name}" (sisa: ${activeTier.remaining}).`,
+        const activeTier = tierState.active_tier;
+        if (ticketQty > activeTier.remaining) {
+          return res.status(400).json({
+            success: false,
+            message: `Jumlah tiket yang dipesan (${ticketQty}) melebihi sisa kuota tier aktif "${activeTier.name}" (sisa: ${activeTier.remaining}).`,
+            remaining: activeTier.remaining,
+            active_tier: activeTier.name,
+          });
+        }
+
+        // Sinkronkan kolom status & available_quota lama di tabel events
+        try {
+          await pool.query(
+            "UPDATE events SET status = 'Tersedia', available_quota = ? WHERE id = ?",
+            [tierState.remaining_quota, evId]
+          );
+        } catch (_) {}
+
+        const tableTiers = await getEventTiersWithActive(pool, evId);
+        activeTierInfo = {
+          id: tableTiers.activeTier?.id || null,
+          tier_name: activeTier.name,
+          price: activeTier.price,
           remaining: activeTier.remaining,
-          active_tier: activeTier.name,
-        });
+        };
+        // Backend WAJIB mengunci harga dari tier aktif saat checkout
+        baseAmount = activeTier.price * ticketQty;
       }
-
-      // Sinkronkan kolom status & available_quota lama di tabel events
-      try {
-        await pool.query(
-          "UPDATE events SET status = 'Tersedia', available_quota = ? WHERE id = ?",
-          [tierState.remaining_quota, evId]
-        );
-      } catch (_) {}
-
-      activeTierInfo = {
-        id: null,
-        tier_name: activeTier.name,
-        price: activeTier.price,
-        remaining: activeTier.remaining,
-      };
-      // Backend WAJIB mengunci harga dari tier aktif saat checkout
-      baseAmount = activeTier.price * ticketQty;
     }
 
     const amount = baseAmount;
@@ -343,8 +382,10 @@ export const createCharge = async (req: Request, res: Response) => {
     const createdAt = new Date();
     const expiredAt = new Date(createdAt.getTime() + 30 * 60 * 1000);
 
-    // ── Penanganan Khusus: "Bayar di Kasir" (Cash) untuk Kedai ────────────────────────
+    // ── Penanganan Khusus: "Bayar di Kasir" (Cash) untuk Kedai / Tiket ─────────────────
     if (isCash) {
+      const cashOrderType = (order_type === 'ticket' || event_id) ? 'ticket' : 'kedai';
+      const resolvedCashTierName = activeTierInfo?.tier_name || requestedTicketType || null;
       try {
         await createTransactionModel(
           cleanOrderId,
@@ -357,26 +398,62 @@ export const createCharge = async (req: Request, res: Response) => {
           'kasir',
           null,
           null,
-          customer_name || 'Pengunjung Kedai RBR',
-          customer_email || 'customer@rumahbudayaratna.id',
-          'kedai',
+          resolvedBuyerName || (cashOrderType === 'ticket' ? 'Pengunjung RBR' : 'Pengunjung Kedai RBR'),
+          resolvedBuyerEmail || 'customer@rumahbudayaratna.id',
+          cashOrderType,
           items ? JSON.stringify(items) : '',
-          expiredAt
+          expiredAt,
+          null,
+          null,
+          resolvedBuyerPhone || null
         );
       } catch (dbErr: any) {
         console.warn('[paymentController] Simpan transactions (kasir) error:', dbErr.message);
       }
 
-      try {
-        await pool.query(
-          `UPDATE orders
-           SET payment_method = 'kasir',
-               expired_at = COALESCE(expired_at, ?),
-               updated_at = NOW()
-           WHERE id = ? OR order_code = ?`,
-          [expiredAt, cleanOrderId, cleanOrderId]
-        );
-      } catch (_) {}
+      if (cashOrderType === 'ticket') {
+        try {
+          const evId = event_id || req.body.eventId;
+          const ttResult = await createTicketTransaction(
+            evId || 0,
+            resolvedBuyerName,
+            resolvedBuyerEmail,
+            ticketQty,
+            finalAmount,
+            'Menunggu Pembayaran',
+            cleanOrderId,
+            'Bayar di Kasir',
+            activeTierInfo?.id || null,
+            resolvedCashTierName,
+            resolvedBuyerPhone,
+            resolvedTicketUserId
+          );
+
+          if (evId && !ttResult?.isQuotaDeducted) {
+            await claimOrDeductTierQuotaOnce(pool, {
+              ticketTransactionId: ttResult?.insertId,
+              orderId: cleanOrderId,
+              eventId: evId,
+              tierId: activeTierInfo?.id || null,
+              tierName: resolvedCashTierName,
+              quantity: ticketQty,
+            });
+          }
+        } catch (ttErr: any) {
+          console.warn('[paymentController] Simpan ticket_transactions (kasir) error:', ttErr.message);
+        }
+      } else {
+        try {
+          await pool.query(
+            `UPDATE orders
+             SET payment_method = 'kasir',
+                 expired_at = COALESCE(expired_at, ?),
+                 updated_at = NOW()
+             WHERE id = ? OR order_code = ?`,
+            [expiredAt, cleanOrderId, cleanOrderId]
+          );
+        } catch (_) {}
+      }
 
       return res.status(200).json({
         success: true,
@@ -389,6 +466,15 @@ export const createCharge = async (req: Request, res: Response) => {
           subtotal: amount,
           discount_amount: discountAmount,
           coupon_code: appliedCoupon ? appliedCoupon.code : null,
+          nama_pemesan: resolvedBuyerName,
+          email_pemesan: resolvedBuyerEmail,
+          no_whatsapp: resolvedBuyerPhone,
+          customer_name: resolvedBuyerName,
+          customer_email: resolvedBuyerEmail,
+          customer_phone: resolvedBuyerPhone,
+          jenis_tiket: resolvedCashTierName || '',
+          tier_name: resolvedCashTierName || '',
+          quantity: ticketQty,
           transaction_status: 'pending',
           status: 'pending',
           bank: 'kasir',
@@ -404,6 +490,12 @@ export const createCharge = async (req: Request, res: Response) => {
           is_expired: false,
           is_paid: false,
         },
+        order_id: cleanOrderId,
+        nama_pemesan: resolvedBuyerName,
+        email_pemesan: resolvedBuyerEmail,
+        no_whatsapp: resolvedBuyerPhone,
+        jenis_tiket: resolvedCashTierName || '',
+        quantity: ticketQty,
       });
     }
 
@@ -413,9 +505,9 @@ export const createCharge = async (req: Request, res: Response) => {
         gross_amount: finalAmount,
       },
       customer_details: {
-        first_name: (customer_name && String(customer_name).trim()) || 'Pengunjung RBR',
-        email: (customer_email && String(customer_email).trim()) || 'customer@rumahbudayaratna.id',
-        phone: (customer_phone && String(customer_phone).trim()) || '081234567890',
+        first_name: resolvedBuyerName || 'Pengunjung RBR',
+        email: resolvedBuyerEmail || 'customer@rumahbudayaratna.id',
+        phone: resolvedBuyerPhone || '081234567890',
       },
     };
 
@@ -536,6 +628,7 @@ export const createCharge = async (req: Request, res: Response) => {
     }
 
     // Simpan data transaksi ke tabel transactions di database MySQL
+    const resolvedChargeTierName = activeTierInfo?.tier_name || requestedTicketType || null;
     try {
       await createTransactionModel(
         cleanOrderId,
@@ -548,13 +641,14 @@ export const createCharge = async (req: Request, res: Response) => {
         isQris ? 'qris' : extractedBank,
         extractedQrString || null,
         extractedQrCodeUrl || null,
-        customer_name || 'Pengunjung RBR',
-        customer_email || 'customer@rumahbudayaratna.id',
+        resolvedBuyerName || 'Pengunjung RBR',
+        resolvedBuyerEmail || 'customer@rumahbudayaratna.id',
         order_type || (isKedai ? 'kedai' : 'ticket'),
         chargeParameter.item_details ? JSON.stringify(chargeParameter.item_details) : (items ? JSON.stringify(items) : ''),
         expiredAt,
         extractedBillerCode,
-        extractedBillKey
+        extractedBillKey,
+        resolvedBuyerPhone || null
       );
     } catch (dbErr: any) {
       console.warn('[paymentController] Simpan transactions error:', dbErr.message);
@@ -581,24 +675,29 @@ export const createCharge = async (req: Request, res: Response) => {
         const evId = event_id || req.body.eventId;
         const ttResult = await createTicketTransaction(
           evId || 0,
-          customer_name || '',
-          customer_email || '',
+          resolvedBuyerName,
+          resolvedBuyerEmail,
           ticketQty,
           finalAmount,
           'Menunggu Pembayaran',
           cleanOrderId,
           isQris ? 'QRIS' : (isCash ? 'Bayar di Kasir' : `Transfer VA ${extractedBank.toUpperCase()}`),
           activeTierInfo?.id || null,
-          activeTierInfo?.tier_name || null
+          resolvedChargeTierName,
+          resolvedBuyerPhone,
+          resolvedTicketUserId
         );
 
-        // Potong kuota tier aktif saat order tiket dibuat (hanya jika baris baru)
-        // events.sold tidak ditambah manual; ticket_transactions berstatus lunas menjadi single source of truth
-        if (!ttResult?.alreadyExists && activeTierInfo?.id && evId) {
-          await pool.query(
-            'UPDATE event_presale_tiers SET sold = sold + ? WHERE id = ?',
-            [ticketQty, activeTierInfo.id]
-          );
+        // Kurangi kuota tier aktif tepat 1x per transaksi (idempoten; klaim reservasi /sell jika sudah dipotong sebelumnya)
+        if (evId && !ttResult?.isQuotaDeducted) {
+          await claimOrDeductTierQuotaOnce(pool, {
+            ticketTransactionId: ttResult?.insertId,
+            orderId: cleanOrderId,
+            eventId: evId,
+            tierId: activeTierInfo?.id || null,
+            tierName: resolvedChargeTierName,
+            quantity: ticketQty,
+          });
         }
       } catch (ttErr: any) {
         console.warn('[paymentController] Simpan ticket_transactions error:', ttErr.message);
@@ -618,6 +717,15 @@ export const createCharge = async (req: Request, res: Response) => {
         subtotal: amount,
         discount_amount: discountAmount,
         coupon_code: appliedCoupon ? appliedCoupon.code : null,
+        nama_pemesan: resolvedBuyerName,
+        email_pemesan: resolvedBuyerEmail,
+        no_whatsapp: resolvedBuyerPhone,
+        customer_name: resolvedBuyerName,
+        customer_email: resolvedBuyerEmail,
+        customer_phone: resolvedBuyerPhone,
+        jenis_tiket: resolvedChargeTierName || '',
+        tier_name: resolvedChargeTierName || '',
+        quantity: ticketQty,
         transaction_status: chargeResponse.transaction_status || 'pending',
         status: 'pending',
         bank: extractedBank,
@@ -669,6 +777,11 @@ export const createTransaction = async (req: Request, res: Response) => {
       customer_name,
       customer_email,
       customer_phone,
+      nama_pemesan,
+      email_pemesan,
+      no_whatsapp,
+      jenis_tiket,
+      tier_name,
       order_type,   // 'kedai' atau 'ticket'
       event_id,
       items,
@@ -676,6 +789,19 @@ export const createTransaction = async (req: Request, res: Response) => {
       promo_code,
       user_id,
     } = req.body;
+
+    const resolvedBuyerName = String(nama_pemesan ?? customer_name ?? req.body.name ?? '').trim();
+    const resolvedBuyerEmail = String(email_pemesan ?? customer_email ?? req.body.email ?? '').trim();
+    const rawBuyerPhone = String(no_whatsapp ?? customer_phone ?? req.body.phone ?? req.body.whatsapp ?? '').trim();
+    const resolvedBuyerPhone = rawBuyerPhone === '081234567890' ? '' : rawBuyerPhone;
+    const requestedTicketType = String(jenis_tiket ?? tier_name ?? '').trim();
+    let resolvedTicketUserId: number | null = (req as any).user?.id || user_id || req.body.userId || null;
+    if (!resolvedTicketUserId && resolvedBuyerEmail) {
+      try {
+        const u = await getUserByEmail(resolvedBuyerEmail);
+        if (u && u.length > 0) resolvedTicketUserId = Number(u[0].id) || null;
+      } catch (_) {}
+    }
 
     const code = coupon_code || promo_code || req.body.code;
 
@@ -698,34 +824,40 @@ export const createTransaction = async (req: Request, res: Response) => {
         ? items.reduce((sum: number, it: any) => sum + Math.max(1, Number(it.quantity || it.qty || 1)), 0)
         : Math.max(1, Number(req.body.quantity || 1));
 
-      // Ambil tier aktif secara berurutan (Presale 1 -> Presale 2 -> Reguler)
-      const tierResult = await getEventTiersWithActive(pool, evId);
-      if (tierResult.allSoldOut || !tierResult.activeTier) {
-        return res.status(400).json({
-          success: false,
-          message: 'Semua tiket presale dan reguler untuk acara ini sudah habis (Sold Out).',
-          all_soldout: true,
-        });
+      // Cek reservasi /sell terlebih dahulu agar tidak salah tier maupun memotong 2x
+      const reservedTier = await findUnclaimedSoldTier(pool, evId, ticketQty);
+      if (reservedTier) {
+        activeTierInfo = reservedTier;
+      } else {
+        // Ambil tier aktif secara berurutan (Presale 1 -> Presale 2 -> Reguler)
+        const tierResult = await getEventTiersWithActive(pool, evId);
+        if (tierResult.allSoldOut || !tierResult.activeTier) {
+          return res.status(400).json({
+            success: false,
+            message: 'Semua tiket presale dan reguler untuk acara ini sudah habis (Sold Out).',
+            all_soldout: true,
+          });
+        }
+
+        const activeTier = tierResult.activeTier;
+        if (ticketQty > activeTier.remaining) {
+          return res.status(400).json({
+            success: false,
+            message: `Jumlah tiket yang dipesan (${ticketQty}) melebihi sisa kuota tier aktif "${activeTier.tier_name}" (sisa: ${activeTier.remaining}).`,
+            remaining: activeTier.remaining,
+            active_tier: activeTier.tier_name,
+          });
+        }
+        activeTierInfo = activeTier;
       }
 
-      const activeTier = tierResult.activeTier;
-      if (ticketQty > activeTier.remaining) {
-        return res.status(400).json({
-          success: false,
-          message: `Jumlah tiket yang dipesan (${ticketQty}) melebihi sisa kuota tier aktif "${activeTier.tier_name}" (sisa: ${activeTier.remaining}).`,
-          remaining: activeTier.remaining,
-          active_tier: activeTier.tier_name,
-        });
-      }
-
-      activeTierInfo = activeTier;
-      subtotal = activeTier.price * ticketQty;
+      subtotal = activeTierInfo.price * ticketQty;
       parsedItems = [
         {
-          id: `TIER-${activeTier.id}`,
-          price: activeTier.price,
+          id: `TIER-${activeTierInfo.id}`,
+          price: activeTierInfo.price,
           quantity: ticketQty,
-          name: `Tiket ${activeTier.tier_name}`,
+          name: `Tiket ${activeTierInfo.tier_name}`,
         },
       ];
     } else {
@@ -813,9 +945,9 @@ export const createTransaction = async (req: Request, res: Response) => {
         gross_amount: finalGrossAmount,
       },
       customer_details: {
-        first_name: (customer_name && String(customer_name).trim()) || 'Pengunjung RBR',
-        email: (customer_email && String(customer_email).trim()) || 'customer@rumahbudayaratna.id',
-        phone: (customer_phone && String(customer_phone).trim()) || '081234567890',
+        first_name: resolvedBuyerName || 'Pengunjung RBR',
+        email: resolvedBuyerEmail || 'customer@rumahbudayaratna.id',
+        phone: resolvedBuyerPhone || '081234567890',
       },
       item_details: finalItemDetails,
       callbacks: {
@@ -827,6 +959,7 @@ export const createTransaction = async (req: Request, res: Response) => {
     const snapTransaction = await snap.createTransaction(snapParameter);
 
     // Simpan ke database MySQL
+    const resolvedSnapTierName = activeTierInfo?.tier_name || requestedTicketType || null;
     try {
       await createTransactionModel(
         cleanOrderId,
@@ -839,10 +972,14 @@ export const createTransaction = async (req: Request, res: Response) => {
         'midtrans',
         null,
         snapTransaction.redirect_url || null,
-        customer_name || 'Pengunjung RBR',
-        customer_email || 'customer@rumahbudayaratna.id',
+        resolvedBuyerName || 'Pengunjung RBR',
+        resolvedBuyerEmail || 'customer@rumahbudayaratna.id',
         order_type || 'kedai',
-        JSON.stringify(finalItemDetails)
+        JSON.stringify(finalItemDetails),
+        null,
+        null,
+        null,
+        resolvedBuyerPhone || null
       );
     } catch (dbErr: any) {
       console.warn('[paymentController] Simpan transactions error:', dbErr.message);
@@ -853,22 +990,29 @@ export const createTransaction = async (req: Request, res: Response) => {
         const evId = event_id || req.body.eventId;
         const ttResult = await createTicketTransaction(
           evId || 0,
-          customer_name || '',
-          customer_email || '',
+          resolvedBuyerName,
+          resolvedBuyerEmail,
           ticketQty,
           finalGrossAmount,
           'Menunggu Pembayaran',
           cleanOrderId,
           'Midtrans Snap',
           activeTierInfo?.id || null,
-          activeTierInfo?.tier_name || null
+          resolvedSnapTierName,
+          resolvedBuyerPhone,
+          resolvedTicketUserId
         );
 
-        if (!ttResult?.alreadyExists && activeTierInfo?.id && evId) {
-          await pool.query(
-            'UPDATE event_presale_tiers SET sold = sold + ? WHERE id = ?',
-            [ticketQty, activeTierInfo.id]
-          );
+        // Kurangi kuota tier aktif tepat 1x per transaksi (idempoten; klaim reservasi /sell jika sudah dipotong sebelumnya)
+        if (evId && !ttResult?.isQuotaDeducted) {
+          await claimOrDeductTierQuotaOnce(pool, {
+            ticketTransactionId: ttResult?.insertId,
+            orderId: cleanOrderId,
+            eventId: evId,
+            tierId: activeTierInfo?.id || null,
+            tierName: resolvedSnapTierName,
+            quantity: ticketQty,
+          });
         }
       } catch (ttErr: any) {
         console.warn('[paymentController] Simpan ticket_transactions error:', ttErr.message);
@@ -889,12 +1033,26 @@ export const createTransaction = async (req: Request, res: Response) => {
         subtotal: subtotal,
         discount_amount: discountAmount,
         coupon_code: appliedCoupon ? appliedCoupon.code : null,
+        nama_pemesan: resolvedBuyerName,
+        email_pemesan: resolvedBuyerEmail,
+        no_whatsapp: resolvedBuyerPhone,
+        customer_name: resolvedBuyerName,
+        customer_email: resolvedBuyerEmail,
+        customer_phone: resolvedBuyerPhone,
+        jenis_tiket: resolvedSnapTierName || '',
+        tier_name: resolvedSnapTierName || '',
+        quantity: ticketQty,
       },
       order_id: cleanOrderId,
       token: snapTransaction.token,
       snap_token: snapTransaction.token,
       snap_url: snapTransaction.redirect_url,
       redirect_url: snapTransaction.redirect_url,
+      nama_pemesan: resolvedBuyerName,
+      email_pemesan: resolvedBuyerEmail,
+      no_whatsapp: resolvedBuyerPhone,
+      jenis_tiket: resolvedSnapTierName || '',
+      quantity: ticketQty,
     });
   } catch (err: any) {
     console.error('[paymentController] createTransaction error:', err.message);
@@ -914,6 +1072,7 @@ export const createTransaction = async (req: Request, res: Response) => {
  */
 export const checkStatus = async (req: Request, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const { orderId } = req.params;
 
     if (!orderId) {
@@ -934,8 +1093,9 @@ export const checkStatus = async (req: Request, res: Response) => {
     );
     const orderRecord: any = orderCheckRows && orderCheckRows.length > 0 ? orderCheckRows[0] : null;
 
-    const isCashTx = (tx && (tx.payment_type === 'cash' || tx.payment_method === 'kasir' || tx.bank === 'kasir' || tx.payment_method === 'Bayar di Kasir')) ||
-                     (orderRecord && (orderRecord.payment_method === 'kasir' || orderRecord.payment_method === 'cash'));
+    const isCashTx =
+      (tx && (tx.payment_type === 'cash' || tx.bank === 'kasir' || tx.payment_method === 'Bayar di Kasir')) ||
+      (!tx && orderRecord && String(orderRecord.payment_method || '').trim().toLowerCase() === 'bayar di kasir');
 
     const now = new Date();
     const txCreatedAt = tx?.created_at ? new Date(tx.created_at) : (orderRecord?.created_at ? new Date(orderRecord.created_at) : null);
@@ -946,10 +1106,17 @@ export const checkStatus = async (req: Request, res: Response) => {
         : (txCreatedAt ? new Date(txCreatedAt.getTime() + 30 * 60 * 1000) : null));
 
     const isPastExpiry = txExpiredAt ? now.getTime() > txExpiredAt.getTime() : false;
-    let isPaid = (tx && (tx.transaction_status === 'settlement' || tx.status === 'paid')) ||
-                 (orderRecord && orderRecord.payment_status === 'PAID');
+    const txStatusLower = String(tx?.transaction_status || '').trim().toLowerCase();
+    const txLocalStatusLower = String(tx?.status || '').trim().toLowerCase();
+    const orderPayStatusUpper = String(orderRecord?.payment_status || '').trim().toUpperCase();
+    let isPaid =
+      ['settlement', 'capture', 'paid', 'lunas'].includes(txStatusLower) ||
+      ['paid', 'settlement', 'lunas'].includes(txLocalStatusLower) ||
+      ['PAID', 'SETTLEMENT', 'CAPTURE', 'LUNAS'].includes(orderPayStatusUpper);
     let isExpired = false;
-    let txStatus = isPaid ? 'settlement' : (tx?.transaction_status || (orderRecord?.payment_status === 'EXPIRED' ? 'expire' : 'pending'));
+    let txStatus = isPaid
+      ? (txStatusLower === 'capture' ? 'capture' : 'settlement')
+      : (tx?.transaction_status || (orderPayStatusUpper === 'EXPIRED' ? 'expire' : 'pending'));
     let statusResponse: any = null;
     let formattedPaymentMethod: string | null = null;
 
@@ -976,7 +1143,7 @@ export const checkStatus = async (req: Request, res: Response) => {
           }
         }
 
-        if (midtransTxStatus === 'settlement' || (midtransTxStatus === 'capture' && fraudStatus === 'accept')) {
+        if (midtransTxStatus === 'settlement' || (midtransTxStatus === 'capture' && fraudStatus !== 'deny')) {
           isPaid = true;
           txStatus = 'settlement';
         } else if (['cancel', 'deny', 'expire'].includes(midtransTxStatus)) {
@@ -1032,6 +1199,14 @@ export const checkStatus = async (req: Request, res: Response) => {
           );
         }
         await updateTicketTransactionPaid(orderId);
+        if (formattedPaymentMethod) {
+          try {
+            await pool.execute(
+              'UPDATE ticket_transactions SET payment_method = ? WHERE order_id = ?',
+              [formattedPaymentMethod, orderId]
+            );
+          } catch (_) {}
+        }
 
         // Sinkronkan ke pesanan kedai agar langsung masuk antrean 'Disiapkan'
         const [updateOrderRes]: any = await pool.execute(
@@ -1039,16 +1214,17 @@ export const checkStatus = async (req: Request, res: Response) => {
            SET payment_status = 'PAID',
                order_status = 'Disiapkan',
                status = 'disiapkan',
+               payment_method = COALESCE(?, payment_method),
                updated_at = NOW()
            WHERE (id = ? OR order_code = ?) AND payment_status != 'PAID'`,
-          [orderId, orderId]
+          [formattedPaymentMethod, orderId, orderId]
         );
 
         // Kirim notifikasi ke user pemesan jika baru berubah menjadi PAID
         if (updateOrderRes?.affectedRows > 0) {
           try {
             const [orderRows]: any = await pool.execute(
-              'SELECT user_id, order_code, total_amount, total_price FROM orders WHERE id = ? OR order_code = ? LIMIT 1',
+              'SELECT user_id, order_code, total_price FROM orders WHERE id = ? OR order_code = ? LIMIT 1',
               [orderId, orderId]
             );
             if (orderRows && orderRows.length > 0) {
@@ -1109,16 +1285,50 @@ export const checkStatus = async (req: Request, res: Response) => {
       ? Math.max(0, Math.floor((txExpiredAt.getTime() - now.getTime()) / 1000))
       : 0;
 
+    let ticketRecord: any = null;
+    try {
+      const [ttRows]: any = await pool.execute(
+        `SELECT tt.*, e.title AS event_title
+         FROM ticket_transactions tt
+         LEFT JOIN events e ON tt.event_id = e.id
+         WHERE tt.order_id = ?
+         LIMIT 1`,
+        [orderId]
+      );
+      if (ttRows && ttRows.length > 0) {
+        ticketRecord = ttRows[0];
+      }
+    } catch (_) {}
+
+    const statusBuyerName = ticketRecord?.customer_name ?? tx?.customer_name ?? '';
+    const statusBuyerEmail = ticketRecord?.customer_email ?? tx?.customer_email ?? '';
+    const statusBuyerPhone = ticketRecord?.customer_phone ?? tx?.customer_phone ?? '';
+    const statusTicketType = ticketRecord?.tier_name ?? '';
+    const statusTicketQty = ticketRecord ? Math.max(1, Number(ticketRecord.quantity) || 1) : undefined;
+
     return res.status(200).json({
       success: true,
       status: {
         transaction_status: txStatus,
+        midtrans_status: txStatus,
+        payment_status: isPaid ? 'PAID' : (isExpired ? 'EXPIRED' : 'UNPAID'),
         is_paid: isPaid,
         is_expired: isExpired,
         order_id: orderId,
+        nama_pemesan: statusBuyerName,
+        email_pemesan: statusBuyerEmail,
+        no_whatsapp: statusBuyerPhone,
+        customer_name: statusBuyerName,
+        customer_email: statusBuyerEmail,
+        customer_phone: statusBuyerPhone,
+        jenis_tiket: statusTicketType,
+        tier_name: statusTicketType,
+        ...(statusTicketQty !== undefined ? { quantity: statusTicketQty } : {}),
+        ...(ticketRecord?.event_id ? { event_id: ticketRecord.event_id } : {}),
+        ...(ticketRecord?.event_title ? { event_title: ticketRecord.event_title } : {}),
         payment_type: statusResponse?.payment_type || (tx ? (tx.payment_type || tx.payment_method) : (isCashTx ? 'cash' : null)),
         payment_method: formattedPaymentMethod || (tx ? tx.payment_method : (isCashTx ? 'Bayar di Kasir' : (orderRecord?.payment_method || null))),
-        gross_amount: tx ? tx.gross_amount : (orderRecord ? orderRecord.total_price : null),
+        gross_amount: tx ? tx.gross_amount : (orderRecord ? orderRecord.total_price : (ticketRecord ? ticketRecord.amount : null)),
         bank: respBank,
         va_number: respVaNumber,
         biller_code: respBillerCode,
@@ -1136,8 +1346,20 @@ export const checkStatus = async (req: Request, res: Response) => {
       data: {
         order_id: orderId,
         transaction_status: txStatus,
+        midtrans_status: txStatus,
+        payment_status: isPaid ? 'PAID' : (isExpired ? 'EXPIRED' : 'UNPAID'),
         is_paid: isPaid,
         is_expired: isExpired,
+        nama_pemesan: statusBuyerName,
+        email_pemesan: statusBuyerEmail,
+        no_whatsapp: statusBuyerPhone,
+        customer_name: statusBuyerName,
+        customer_email: statusBuyerEmail,
+        customer_phone: statusBuyerPhone,
+        jenis_tiket: statusTicketType,
+        tier_name: statusTicketType,
+        ...(statusTicketQty !== undefined ? { quantity: statusTicketQty } : {}),
+        ...(ticketRecord ? { ticket: ticketRecord } : {}),
         bank: respBank,
         va_number: respVaNumber,
         biller_code: respBillerCode,
@@ -1174,22 +1396,26 @@ export const checkStatus = async (req: Request, res: Response) => {
 };
 
 /**
- * Memetakan respons aktual Midtrans ke format nama metode pembayaran yang rapi.
+ * Menerjemahkan respons aktual Midtrans ke label metode pembayaran yang jelas.
  */
-export function formatMidtransPaymentMethod(midtransResponse: any): string {
-  if (!midtransResponse || !midtransResponse.payment_type) {
+export function extractMidtransPaymentMethod(midtransData: any): string {
+  if (!midtransData || !midtransData.payment_type) {
     return 'Midtrans';
   }
 
-  const paymentType = String(midtransResponse.payment_type).toLowerCase().trim();
+  const paymentType = String(midtransData.payment_type).toLowerCase().trim();
+  if (!paymentType || paymentType === 'snap') {
+    return 'Midtrans';
+  }
 
   if (paymentType === 'bank_transfer') {
-    if (midtransResponse.permata_va_number) {
-      return 'VA Permata';
-    }
-    const vaBank = midtransResponse.va_numbers?.[0]?.bank;
+    const vaBank = midtransData.va_numbers?.[0]?.bank;
     if (vaBank) {
-      return `VA ${String(vaBank).toUpperCase().trim()}`;
+      const bankUpper = String(vaBank).toUpperCase().trim();
+      return bankUpper === 'PERMATA' ? 'VA Permata' : `VA ${bankUpper}`;
+    }
+    if (midtransData.permata_va_number) {
+      return 'VA Permata';
     }
     return 'Virtual Account';
   }
@@ -1207,15 +1433,254 @@ export function formatMidtransPaymentMethod(midtransResponse: any): string {
     return 'ShopeePay';
   }
   if (paymentType === 'cstore') {
-    return midtransResponse.store ? String(midtransResponse.store).toUpperCase().trim() : 'Minimarket';
+    return midtransData.store ? String(midtransData.store).toUpperCase().trim() : 'Minimarket';
   }
 
-  // Default fallback: format payment_type secara rapi
+  // Default fallback: format payment_type menjadi huruf rapi (bukan 'snap')
   return paymentType
     .split('_')
     .filter(Boolean)
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
     .join(' ');
+}
+
+/**
+ * Memetakan respons aktual Midtrans ke format nama metode pembayaran yang rapi.
+ */
+export function formatMidtransPaymentMethod(midtransResponse: any): string {
+  return extractMidtransPaymentMethod(midtransResponse);
+}
+
+/**
+ * Mengambil status transaksi langsung dari Midtrans Status API (Sandbox/Production)
+ * menggunakan MIDTRANS_SERVER_KEY dari .env.
+ * Mengembalikan null jika gagal, timeout, atau transaksi belum tercatat (404).
+ */
+export async function fetchMidtransStatusFromApi(orderCode: string): Promise<any | null> {
+  const cleanCode = String(orderCode || '').trim();
+  if (!cleanCode) return null;
+
+  const serverKey = process.env.MIDTRANS_SERVER_KEY || 'SB-Mid-server-cNRPfg50s3Xc.ZQuesNEDHdv';
+  if (!serverKey) return null;
+
+  try {
+    const encodedAuth = Buffer.from(`${serverKey}:`).toString('base64');
+    const isProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true';
+    const midtransOrigin = isProduction
+      ? 'https://api.midtrans.com'
+      : 'https://api.sandbox.midtrans.com';
+
+    const statusResponse = await fetch(
+      `${midtransOrigin}/v2/${encodeURIComponent(cleanCode)}/status`,
+      {
+        headers: { Authorization: `Basic ${encodedAuth}`, Accept: 'application/json' },
+        signal: typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function'
+          ? (AbortSignal as any).timeout(5000)
+          : undefined,
+      }
+    );
+
+    if (!statusResponse.ok) {
+      return null;
+    }
+
+    const payload: any = await statusResponse.json();
+    if (!payload || String(payload.status_code || '') === '404') {
+      return null;
+    }
+    return payload;
+  } catch (err: any) {
+    console.warn(`[fetchMidtransStatusFromApi] Lewati cek Midtrans untuk ${cleanCode}:`, err?.message || err);
+    return null;
+  }
+}
+
+export interface TicketMidtransSyncResult {
+  transactionStatus: string;
+  midtransChecked: boolean;
+  updatedToPaid: boolean;
+  paymentMethod?: string;
+}
+
+/**
+ * Sinkronkan status transaksi tiket event (ticket_transactions) ke Midtrans Status API
+ * jika status di MySQL lokal masih pending / Menunggu Pembayaran.
+ */
+export async function syncTicketStatusWithMidtrans(ticketRow: any): Promise<TicketMidtransSyncResult> {
+  if (!ticketRow) {
+    return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
+  }
+
+  const rawStatus = String(ticketRow.status || '').trim().toLowerCase();
+  const rawPm = String(ticketRow.payment_method || '').trim().toLowerCase();
+  const isSnapPm = rawPm === 'snap';
+  const isAlreadyPaidLocal = ['lunas', 'paid', 'settlement', 'capture'].includes(rawStatus);
+  const isTerminalFailedLocal = ['batal', 'gagal', 'expire', 'expired', 'cancel', 'deny'].includes(rawStatus);
+
+  if (isAlreadyPaidLocal && !isSnapPm) {
+    return { transactionStatus: 'settlement', midtransChecked: false, updatedToPaid: false };
+  }
+  if (isTerminalFailedLocal && !isSnapPm) {
+    return { transactionStatus: rawStatus, midtransChecked: false, updatedToPaid: false };
+  }
+
+  const orderCode = String(ticketRow.order_id || '').trim();
+  if (!orderCode) {
+    return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
+  }
+
+  try {
+    const midtransStatus = await fetchMidtransStatusFromApi(orderCode);
+    if (!midtransStatus) {
+      return { transactionStatus: isAlreadyPaidLocal ? 'settlement' : (isTerminalFailedLocal ? rawStatus : 'pending'), midtransChecked: false, updatedToPaid: false };
+    }
+
+    const transactionStatus = String(midtransStatus.transaction_status || '').toLowerCase();
+    const fraudStatus = String(midtransStatus.fraud_status || '').toLowerCase();
+    const formattedMethod = midtransStatus.payment_type
+      ? extractMidtransPaymentMethod(midtransStatus)
+      : null;
+    const hasSpecificMethod = Boolean(formattedMethod && formattedMethod !== 'Midtrans');
+
+    // Jika status lokal sudah final (lunas/gagal) dan dicek ulang karena payment_method masih 'snap',
+    // cukup perbarui payment_method tanpa mengubah status atau menyentuh kuota.
+    if (isAlreadyPaidLocal || isTerminalFailedLocal) {
+      if (hasSpecificMethod && formattedMethod) {
+        try {
+          if (ticketRow.id) {
+            await pool.execute(
+              'UPDATE ticket_transactions SET payment_method = ? WHERE id = ?',
+              [formattedMethod, ticketRow.id]
+            );
+          } else {
+            await pool.execute(
+              'UPDATE ticket_transactions SET payment_method = ? WHERE order_id = ?',
+              [formattedMethod, orderCode]
+            );
+          }
+          await pool.execute(
+            `UPDATE transactions
+             SET payment_method = ?,
+                 payment_type = COALESCE(?, payment_type),
+                 payment_response = ?,
+                 updated_at = NOW()
+             WHERE order_id = ?`,
+            [
+              formattedMethod,
+              midtransStatus.payment_type || null,
+              JSON.stringify(midtransStatus),
+              orderCode,
+            ]
+          );
+          ticketRow.payment_method = formattedMethod;
+        } catch (_) {}
+      }
+
+      return {
+        transactionStatus: isAlreadyPaidLocal ? (transactionStatus || 'settlement') : rawStatus,
+        midtransChecked: true,
+        updatedToPaid: false,
+        paymentMethod: hasSpecificMethod ? formattedMethod! : ticketRow.payment_method,
+      };
+    }
+
+    const isPaid =
+      transactionStatus === 'settlement' ||
+      (transactionStatus === 'capture' && fraudStatus !== 'deny');
+
+    if (isPaid) {
+      const currentPmLower = String(ticketRow.payment_method || '').trim().toLowerCase();
+      const nextPaymentMethod =
+        hasSpecificMethod && formattedMethod
+          ? formattedMethod
+          : (['cash', 'kasir', 'tunai', 'bayar di kasir', 'pay_at_cashier', ''].includes(currentPmLower)
+            ? 'Midtrans'
+            : String(ticketRow.payment_method));
+
+      if (ticketRow.id) {
+        await pool.execute(
+          `UPDATE ticket_transactions
+           SET status = 'Lunas',
+               payment_method = ?
+           WHERE id = ?`,
+          [nextPaymentMethod, ticketRow.id]
+        );
+      } else {
+        await pool.execute(
+          `UPDATE ticket_transactions
+           SET status = 'Lunas',
+               payment_method = ?
+           WHERE order_id = ?`,
+          [nextPaymentMethod, orderCode]
+        );
+      }
+
+      try {
+        await pool.execute(
+          `UPDATE transactions
+           SET status = 'paid',
+               transaction_status = ?,
+               payment_method = COALESCE(?, payment_method),
+               payment_type = COALESCE(?, payment_type),
+               payment_response = ?,
+               updated_at = NOW()
+           WHERE order_id = ?`,
+          [
+            transactionStatus === 'capture' ? 'capture' : 'settlement',
+            nextPaymentMethod,
+            midtransStatus.payment_type || null,
+            JSON.stringify(midtransStatus),
+            orderCode,
+          ]
+        );
+      } catch (_) {}
+
+      ticketRow.status = 'Lunas';
+      ticketRow.payment_method = nextPaymentMethod;
+
+      return {
+        transactionStatus: transactionStatus || 'settlement',
+        midtransChecked: true,
+        updatedToPaid: true,
+        paymentMethod: nextPaymentMethod,
+      };
+    }
+
+    if (hasSpecificMethod && formattedMethod) {
+      try {
+        if (ticketRow.id) {
+          await pool.execute(
+            'UPDATE ticket_transactions SET payment_method = ? WHERE id = ?',
+            [formattedMethod, ticketRow.id]
+          );
+        } else {
+          await pool.execute(
+            'UPDATE ticket_transactions SET payment_method = ? WHERE order_id = ?',
+            [formattedMethod, orderCode]
+          );
+        }
+        await pool.execute(
+          `UPDATE transactions
+           SET payment_method = ?,
+               payment_type = COALESCE(?, payment_type),
+               updated_at = NOW()
+           WHERE order_id = ?`,
+          [formattedMethod, midtransStatus.payment_type || null, orderCode]
+        );
+        ticketRow.payment_method = formattedMethod;
+      } catch (_) {}
+    }
+
+    return {
+      transactionStatus: transactionStatus || 'pending',
+      midtransChecked: true,
+      updatedToPaid: false,
+      paymentMethod: hasSpecificMethod ? formattedMethod! : undefined,
+    };
+  } catch (err: any) {
+    console.warn(`[syncTicketStatusWithMidtrans] Midtrans check skipped for ${orderCode}:`, err?.message || err);
+    return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
+  }
 }
 
 /**
@@ -1264,21 +1729,38 @@ export const handleNotification = async (req: Request, res: Response) => {
       const existingTtRows = await getTicketTransactionByOrderId(orderId);
       const existingTt: any = existingTtRows[0] || null;
 
+      const formattedPaymentMethod = statusResponse?.payment_type
+        ? extractMidtransPaymentMethod(statusResponse)
+        : null;
+      const hasSpecificMethod = Boolean(formattedPaymentMethod && formattedPaymentMethod !== 'Midtrans');
+
       const isTxAlreadyPaid = existingTx && ['paid', 'settlement', 'capture'].includes(String(existingTx.status || '').toLowerCase()) ||
         (existingTx && ['settlement', 'capture'].includes(String(existingTx.transaction_status || '').toLowerCase()));
       const isTtAlreadyPaid = existingTt && ['paid', 'settlement', 'capture', 'lunas'].includes(String(existingTt.status || '').toLowerCase());
 
       if (isTxAlreadyPaid || isTtAlreadyPaid) {
+        if (hasSpecificMethod && formattedPaymentMethod) {
+          try {
+            if (existingTt && String(existingTt.payment_method || '').trim().toLowerCase() === 'snap') {
+              await pool.execute(
+                'UPDATE ticket_transactions SET payment_method = ? WHERE order_id = ?',
+                [formattedPaymentMethod, orderId]
+              );
+            }
+            if (existingTx && String(existingTx.payment_method || '').trim().toLowerCase() === 'snap') {
+              await pool.execute(
+                'UPDATE transactions SET payment_method = ?, payment_type = COALESCE(?, payment_type), updated_at = NOW() WHERE order_id = ?',
+                [formattedPaymentMethod, statusResponse.payment_type || null, orderId]
+              );
+            }
+          } catch (_) {}
+        }
         return res.status(200).json({ status: 'ok', message: 'Transaksi sudah lunas (idempotent).' });
       }
 
       await updateTransactionStatus(orderStatus, txStatus, statusResponse, orderId);
 
-      const formattedPaymentMethod = statusResponse?.payment_type
-        ? formatMidtransPaymentMethod(statusResponse)
-        : null;
-
-      if (formattedPaymentMethod) {
+      if (hasSpecificMethod && formattedPaymentMethod) {
         try {
           await pool.execute(
             'UPDATE orders SET payment_method = ?, updated_at = NOW() WHERE id = ? OR order_code = ?',
@@ -1286,6 +1768,10 @@ export const handleNotification = async (req: Request, res: Response) => {
           );
           await pool.execute(
             'UPDATE ticket_transactions SET payment_method = ? WHERE order_id = ?',
+            [formattedPaymentMethod, orderId]
+          );
+          await pool.execute(
+            'UPDATE transactions SET payment_method = ?, updated_at = NOW() WHERE order_id = ?',
             [formattedPaymentMethod, orderId]
           );
         } catch (_) {}
@@ -1343,26 +1829,43 @@ export const handleNotification = async (req: Request, res: Response) => {
         } catch (_) {}
       }
 
-      // Sinkronkan status tiket jika merupakan transaksi tiket
-      const ticketStatus =
-        orderStatus === 'paid' ? 'Lunas' :
-        orderStatus === 'failed' ? 'Gagal' : 'Menunggu Pembayaran';
-      await updateTicketTransactionStatus(ticketStatus, orderId);
-
-      // Jika gagal / kedaluwarsa / dibatalkan: kembalikan kuota tier dan event otomatis
+      // Jika gagal / kedaluwarsa / dibatalkan: kembalikan kuota tier dan event otomatis secara idempoten
       if (orderStatus === 'failed' || ['expire', 'cancel', 'deny'].includes(transactionStatus)) {
         try {
           const ttRows = await getTicketTransactionByOrderId(orderId);
-          if (ttRows.length > 0 && ttRows[0].event_id && ttRows[0].status !== 'Batal' && ttRows[0].status !== 'Gagal') {
+          if (ttRows.length > 0 && ttRows[0].event_id) {
             const ticket = ttRows[0];
-            const qty = Math.max(1, Number(ticket.quantity) || 1);
-            await refundTierQuota(pool, ticket.tier_id ?? null, ticket.event_id, qty);
-            console.log(`[handleNotification] Kuota tiket ${orderId} (tier: ${ticket.tier_name}, qty: ${qty}) berhasil dikembalikan.`);
+            const refunded = await refundQuotaIdempotent(pool, ticket);
+            if (refunded) {
+              console.log(`[handleNotification] Kuota tiket ${orderId} (tier: ${ticket.tier_name}, qty: ${Math.max(1, Number(ticket.quantity) || 1)}) berhasil dikembalikan.`);
+            }
           }
         } catch (rfErr: any) {
           console.warn('[handleNotification] Refund tier quota error:', rfErr.message);
         }
       }
+
+      // Sinkronkan status tiket jika merupakan transaksi tiket (idempoten: jangan potong kuota lagi bila is_quota_deducted = 1)
+      if (orderStatus === 'paid') {
+        try {
+          const ttRows = await getTicketTransactionByOrderId(orderId);
+          if (ttRows.length > 0 && ttRows[0].event_id && !ttRows[0].is_quota_deducted) {
+            await claimOrDeductTierQuotaOnce(pool, {
+              ticketTransactionId: ttRows[0].id,
+              orderId,
+              eventId: ttRows[0].event_id,
+              tierId: ttRows[0].tier_id ?? null,
+              tierName: ttRows[0].tier_name ?? null,
+              quantity: Math.max(1, Number(ttRows[0].quantity) || 1),
+            });
+          }
+        } catch (_) {}
+      }
+
+      const ticketStatus =
+        orderStatus === 'paid' ? 'Lunas' :
+        orderStatus === 'failed' ? 'Gagal' : 'Menunggu Pembayaran';
+      await updateTicketTransactionStatus(ticketStatus, orderId);
 
       // Jika lunas: kirim notifikasi pembayaran tiket berhasil
       if (orderStatus === 'paid') {

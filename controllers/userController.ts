@@ -6,6 +6,8 @@ import {
   updateUserVerification,
   deleteUserById,
 } from '../models/userModel';
+import { syncOrderStatusWithMidtrans } from './orderController';
+import { syncTicketStatusWithMidtrans } from './paymentController';
 
 /**
  * GET /api/users & GET /api/members
@@ -304,10 +306,35 @@ export async function getRealtimeProfile(req: Request, res: Response) {
     // 4. Pesanan kedai (orders)
     let orders: any[] = [];
     try {
-      const [orderRows]: any = await pool.query(
+      let [orderRows]: any = await pool.query(
         `SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC`,
         [userId]
       );
+      if (Array.isArray(orderRows) && orderRows.length > 0) {
+        try {
+          const pendingOrders = orderRows
+            .filter((o: any) => {
+              const ps = String(o.payment_status || 'UNPAID').trim().toUpperCase();
+              const st = String(o.status || '').trim().toLowerCase();
+              return ['UNPAID', 'PENDING', ''].includes(ps) && !['batal', 'selesai', 'completed', 'done'].includes(st);
+            })
+            .slice(0, 15);
+          if (pendingOrders.length > 0) {
+            const syncResults = await Promise.all(
+              pendingOrders.map((o: any) => syncOrderStatusWithMidtrans(o))
+            );
+            if (syncResults.some((r) => r.updatedToPaid)) {
+              const [refreshedOrders]: any = await pool.query(
+                `SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC`,
+                [userId]
+              );
+              orderRows = refreshedOrders;
+            }
+          }
+        } catch (syncErr: any) {
+          console.warn('[getRealtimeProfile][orders-sync]', syncErr?.message || syncErr);
+        }
+      }
       orders = (Array.isArray(orderRows) ? orderRows : []).map((o: any) => {
         let parsedItems: any = [];
         const rawItems = o.items_json || o.items;
@@ -343,9 +370,30 @@ export async function getRealtimeProfile(req: Request, res: Response) {
          ORDER BY tt.created_at DESC`,
         [userId, userEmail]
       );
+      if (Array.isArray(ticketRows) && ticketRows.length > 0) {
+        try {
+          const pendingTickets = ticketRows
+            .filter((t: any) => {
+              const st = String(t.status || '').trim().toLowerCase();
+              return ['menunggu pembayaran', 'pending', 'unpaid', ''].includes(st) && t.order_id;
+            })
+            .slice(0, 15);
+          if (pendingTickets.length > 0) {
+            await Promise.all(pendingTickets.map((t: any) => syncTicketStatusWithMidtrans(t)));
+          }
+        } catch (syncErr: any) {
+          console.warn('[getRealtimeProfile][tickets-sync]', syncErr?.message || syncErr);
+        }
+      }
       tickets = (Array.isArray(ticketRows) ? ticketRows : []).map((t: any) => ({
         ...t,
         ticket_code: t.ticket_code || `#TKT-${String(t.id).padStart(4, '0')}`,
+        nama_pemesan: t.customer_name || '',
+        email_pemesan: t.customer_email || '',
+        no_whatsapp: t.customer_phone || '',
+        customer_phone: t.customer_phone || '',
+        jenis_tiket: t.tier_name || 'Reguler',
+        tier_name: t.tier_name || 'Reguler',
         schedule: [t.event_date, t.event_time].filter(Boolean).join(' ').trim(),
         total: Number(t.amount || 0),
       }));

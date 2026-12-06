@@ -4,6 +4,7 @@ import {
   getEventTiersWithActive,
   deductTierQuota,
   refundTierQuota,
+  refundQuotaIdempotent,
 } from '../models/presaleModel';
 import { getTicketTransactionByOrderId, updateTicketTransactionStatus } from '../models/transactionModel';
 
@@ -224,16 +225,33 @@ export const sellTier = async (req: Request, res: Response, next: NextFunction) 
       });
     }
 
-    await conn.query(
-      'UPDATE event_presale_tiers SET sold = sold + ? WHERE id = ?',
-      [qty, tierId]
-    );
+    try {
+      await conn.query(
+        'UPDATE event_presale_tiers SET sold = sold + ?, unclaimed_sold = COALESCE(unclaimed_sold, 0) + ?, last_sell_at = NOW() WHERE id = ?',
+        [qty, qty, tierId]
+      );
+    } catch (_) {
+      await conn.query(
+        'UPDATE event_presale_tiers SET sold = sold + ? WHERE id = ?',
+        [qty, tierId]
+      );
+    }
 
-    // Update juga tabel events
-    await conn.query(
-      'UPDATE events SET booked_count = booked_count + ?, sold = sold + ? WHERE id = ?',
-      [qty, qty, tier.event_id]
+    // Update juga tabel events dengan status ketersediaan yang sinkron
+    const [evRows]: any = await conn.query(
+      'SELECT quota, booked_count, sold FROM events WHERE id = ? FOR UPDATE',
+      [tier.event_id]
     );
+    if (evRows && evRows.length > 0) {
+      const evQuota = Number(evRows[0].quota) || 0;
+      const curBooked = Number(evRows[0].booked_count ?? evRows[0].sold ?? 0);
+      const newBooked = curBooked + qty;
+      const newStatus = evQuota > 0 && newBooked >= evQuota ? 'Tiket Penuh' : 'Tiket Tersedia';
+      await conn.query(
+        'UPDATE events SET booked_count = ?, sold = ?, status = ? WHERE id = ?',
+        [newBooked, newBooked, newStatus, tier.event_id]
+      );
+    }
 
     await conn.commit();
 
@@ -328,7 +346,7 @@ export const cancelTicketOrder = async (req: Request, res: Response, next: NextF
 
     const qty = Math.max(1, Number(ticket.quantity) || 1);
     if (ticket.event_id) {
-      await refundTierQuota(pool, ticket.tier_id ?? null, ticket.event_id, qty);
+      await refundQuotaIdempotent(pool, ticket);
     }
 
     await updateTicketTransactionStatus('Batal', orderId);

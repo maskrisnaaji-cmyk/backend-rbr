@@ -10,6 +10,9 @@ router.get('/', orderController.getAllOrders);
 // Harus didefinisikan sebelum route /:id.
 router.get('/:orderCode/check-status', orderController.checkOrderPaymentStatus);
 
+// GET /api/kedai/orders/:id/status & /api/orders/:id/status — Detail & sinkronisasi status pesanan
+router.get('/:id/status', orderController.getOrderById);
+
 // GET /api/kedai/orders/:id & /api/orders/:id — Ambil satu pesanan
 router.get('/:id', orderController.getOrderById);
 

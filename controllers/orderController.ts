@@ -5,7 +5,6 @@ import {
   getOrderByIdOrCode,
   insertOrUpdateOrder,
   payOrderById,
-  updateOrderStatusById,
   deleteOrderByIdOrCode,
 } from '../models/orderModel';
 import { createUserNotification } from '../models/notificationModel';
@@ -35,6 +34,7 @@ export async function autoExpireKedaiOrders() {
           updated_at = NOW()
       WHERE payment_status = 'UNPAID'
         AND LOWER(COALESCE(payment_method, '')) NOT IN ('cash', 'kasir', 'tunai', 'bayar di kasir', 'pay_at_cashier')
+        AND LOWER(COALESCE(status, '')) NOT IN ('selesai', 'completed', 'done', 'batal')
         AND (
           (expired_at IS NOT NULL AND expired_at < NOW())
           OR (expired_at IS NULL AND created_at < NOW() - INTERVAL 30 MINUTE)
@@ -133,13 +133,28 @@ export function formatOrderRow(row: any) {
     paymentStatus = 'EXPIRED';
   }
 
+  const rawStatusLower = String(row.status || '').trim().toLowerCase();
+  const rawOrderStatusLower = String(row.order_status || '').trim().toLowerCase();
+  const isCompletedStatus =
+    ['selesai', 'selesai dinikmati', 'completed', 'done', 'finished'].includes(rawStatusLower) ||
+    ['selesai', 'selesai dinikmati', 'completed', 'done', 'finished'].includes(rawOrderStatusLower);
+
   let orderStatus = row.order_status || (
-    row.status === 'disiapkan' ? 'Disiapkan' :
-    row.status === 'selesai' ? 'Selesai' : 'Menunggu'
+    ['disiapkan', 'diantar', 'siap_diambil'].includes(rawStatusLower) ? 'Disiapkan' :
+    isCompletedStatus ? 'Selesai' :
+    rawStatusLower === 'batal' ? 'Batal (Kedaluwarsa)' : 'Menunggu'
   );
-  if (isExpired && (orderStatus === 'Menunggu' || row.status === 'menunggu')) {
+  if (isCompletedStatus) {
+    orderStatus = 'Selesai';
+  } else if (isExpired && (orderStatus === 'Menunggu' || rawStatusLower === 'menunggu')) {
     orderStatus = 'Batal (Kedaluwarsa)';
   }
+
+  const normalizedStatus = isExpired
+    ? 'batal'
+    : isCompletedStatus
+      ? 'selesai'
+      : (['diantar', 'siap_diambil'].includes(rawStatusLower) ? rawStatusLower : orderStatus.toLowerCase());
 
   return {
     id: row.id,
@@ -153,7 +168,7 @@ export function formatOrderRow(row: any) {
     total: row.total || `Rp ${totalPrice.toLocaleString('id-ID')}`,
     payment_status: paymentStatus,       // 'UNPAID' | 'PAID' | 'EXPIRED'
     order_status: orderStatus,           // 'Menunggu' | 'Disiapkan' | 'Selesai' | 'Batal (Kedaluwarsa)'
-    status: orderStatus.toLowerCase(),   // 'menunggu' | 'disiapkan' | 'selesai' | 'batal'
+    status: normalizedStatus,            // 'menunggu' | 'disiapkan' | 'diantar' | 'siap_diambil' | 'selesai' | 'batal'
     payment_method: row.payment_method || 'Kasir',
     time: row.time || 'Baru saja',
     created_at: createdAt ? createdAt.toISOString() : null,
@@ -180,8 +195,8 @@ export const getAllOrders = async (req: Request, res: Response) => {
     const conditions: string[] = [];
     const params: any[] = [];
 
-    // Tab default menampilkan order lunas + order tunai yang menunggu
-    // konfirmasi kasir. Query payment_status eksplisit tetap dihormati.
+    // Tab default menampilkan order lunas + order tunai + order yang sudah selesai
+    // agar baik pesanan aktif maupun riwayat pesanan selesai ikut dikembalikan.
     if (all === 'true') {
       if (payment_status) {
         conditions.push('payment_status = ?');
@@ -189,13 +204,20 @@ export const getAllOrders = async (req: Request, res: Response) => {
       }
     } else {
       conditions.push(
-        "(payment_status = 'PAID' OR LOWER(COALESCE(payment_method, '')) IN ('cash', 'tunai', 'bayar di kasir', 'kasir', 'pay_at_cashier'))"
+        "(payment_status = 'PAID' OR LOWER(COALESCE(payment_method, '')) IN ('cash', 'tunai', 'bayar di kasir', 'kasir', 'pay_at_cashier') OR LOWER(COALESCE(status, '')) IN ('selesai', 'completed', 'done') OR LOWER(COALESCE(order_status, '')) IN ('selesai', 'selesai dinikmati', 'completed', 'done'))"
       );
     }
 
-    if (status && status !== 'semua') {
-      conditions.push('(order_status = ? OR status = ?)');
-      params.push(status, status.toLowerCase());
+    const normalizedFilterStatus = String(status || '').trim().toLowerCase();
+    if (normalizedFilterStatus && normalizedFilterStatus !== 'semua' && normalizedFilterStatus !== 'all') {
+      if (['selesai', 'selesai dinikmati', 'completed', 'done', 'finished'].includes(normalizedFilterStatus)) {
+        conditions.push(
+          "(LOWER(COALESCE(order_status, '')) IN ('selesai', 'selesai dinikmati', 'completed', 'done', 'finished') OR LOWER(COALESCE(status, '')) IN ('selesai', 'selesai dinikmati', 'completed', 'done', 'finished'))"
+        );
+      } else {
+        conditions.push("(LOWER(COALESCE(order_status, '')) = ? OR LOWER(COALESCE(status, '')) = ?)");
+        params.push(normalizedFilterStatus, normalizedFilterStatus);
+      }
     }
 
     if (conditions.length > 0) {
@@ -218,14 +240,140 @@ export const getAllOrders = async (req: Request, res: Response) => {
   }
 };
 
+interface MidtransSyncResult {
+  transactionStatus: string;
+  midtransChecked: boolean;
+  updatedToPaid: boolean;
+}
+
+/**
+ * Sinkronkan status pembayaran order kedai ke Midtrans Status API jika di DB lokal
+ * masih berstatus pending/UNPAID dan bukan metode pembayaran tunai di kasir.
+ * Dibungkus try-catch agar kegagalan Midtrans atau order tunai tidak memicu HTTP 500.
+ */
+async function syncOrderStatusWithMidtrans(orderRow: any): Promise<MidtransSyncResult> {
+  if (!orderRow) {
+    return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
+  }
+
+  const localPaymentStatus = String(orderRow.payment_status || 'UNPAID').trim().toUpperCase();
+  const localStatus = String(orderRow.status || '').trim().toLowerCase();
+  const isAlreadyPaid = ['PAID', 'SETTLEMENT', 'LUNAS'].includes(localPaymentStatus);
+
+  if (isAlreadyPaid) {
+    return { transactionStatus: 'settlement', midtransChecked: false, updatedToPaid: false };
+  }
+
+  const isPendingLocal = ['UNPAID', 'PENDING', ''].includes(localPaymentStatus) || localStatus === 'pending';
+  const midtransOrderId = String(orderRow.midtrans_order_id || orderRow.order_code || orderRow.id || '').trim();
+
+  if (!isPendingLocal || isCashPaymentMethod(orderRow.payment_method) || !midtransOrderId) {
+    return {
+      transactionStatus: localPaymentStatus === 'EXPIRED' ? 'expire' : 'pending',
+      midtransChecked: false,
+      updatedToPaid: false,
+    };
+  }
+
+  const serverKey = process.env.MIDTRANS_SERVER_KEY || 'SB-Mid-server-cNRPfg50s3Xc.ZQuesNEDHdv';
+  if (!serverKey) {
+    return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
+  }
+
+  try {
+    const encodedAuth = Buffer.from(`${serverKey}:`).toString('base64');
+    const isProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true';
+    const midtransOrigin = isProduction
+      ? 'https://api.midtrans.com'
+      : 'https://api.sandbox.midtrans.com';
+
+    const statusResponse = await fetch(
+      `${midtransOrigin}/v2/${encodeURIComponent(midtransOrderId)}/status`,
+      {
+        headers: { Authorization: `Basic ${encodedAuth}`, Accept: 'application/json' },
+        signal: typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function'
+          ? (AbortSignal as any).timeout(5000)
+          : undefined,
+      }
+    );
+
+    if (!statusResponse.ok) {
+      return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
+    }
+
+    const midtransStatus: any = await statusResponse.json();
+    if (String(midtransStatus?.status_code || '') === '404') {
+      return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
+    }
+
+    const transactionStatus = String(midtransStatus.transaction_status || '').toLowerCase();
+    const fraudStatus = String(midtransStatus.fraud_status || '').toLowerCase();
+    const targetId = orderRow.id;
+
+    if (midtransStatus?.payment_type) {
+      const formattedPaymentMethod = formatMidtransPaymentMethod(midtransStatus);
+      try {
+        await pool.execute(
+          'UPDATE orders SET payment_method = ?, updated_at = NOW() WHERE id = ? OR order_code = ?',
+          [formattedPaymentMethod, targetId, midtransOrderId]
+        );
+      } catch (_) {}
+    }
+
+    const isPaid =
+      transactionStatus === 'settlement' ||
+      (transactionStatus === 'capture' && fraudStatus !== 'deny');
+
+    if (isPaid) {
+      const [updateOrderRes]: any = await pool.execute(
+        `UPDATE orders
+         SET payment_status = 'PAID',
+             order_status = 'Disiapkan',
+             status = 'disiapkan',
+             updated_at = NOW()
+         WHERE (id = ? OR order_code = ?) AND payment_status != 'PAID'`,
+        [targetId, midtransOrderId]
+      );
+
+      try {
+        await pool.execute(
+          "UPDATE transactions SET status = 'paid', transaction_status = ?, updated_at = NOW() WHERE order_id IN (?, ?)",
+          [transactionStatus === 'capture' ? 'capture' : 'settlement', targetId, midtransOrderId]
+        );
+      } catch (_) {}
+
+      if (updateOrderRes?.affectedRows > 0) {
+        try {
+          await createUserNotification({
+            userId: orderRow.user_id || null,
+            orderId: String(midtransOrderId),
+            title: 'Pesanan Disiapkan',
+            message: `Pembayaran pesanan ${midtransOrderId} berhasil. Pesanan Anda sedang disiapkan.`,
+            type: 'order',
+            orderStatus: 'Sedang Diproses',
+            email: orderRow.customer_email || null,
+            phone: orderRow.customer_phone || null,
+          });
+        } catch (_) {}
+      }
+
+      return { transactionStatus: transactionStatus || 'settlement', midtransChecked: true, updatedToPaid: true };
+    }
+
+    return { transactionStatus: transactionStatus || 'pending', midtransChecked: true, updatedToPaid: false };
+  } catch (midtransErr: any) {
+    console.warn(`[syncOrderStatusWithMidtrans] Midtrans check skipped for ${midtransOrderId}:`, midtransErr?.message || midtransErr);
+    return { transactionStatus: 'pending', midtransChecked: false, updatedToPaid: false };
+  }
+}
+
 /**
  * GET /api/kedai/orders/:id & /api/orders/:id
- * Mengambil detail satu pesanan berdasarkan ID atau Order Code
+ * Mengambil detail satu pesanan berdasarkan ID atau Order Code,
+ * sekaligus melakukan pengecekan aktif ke Midtrans jika masih pending.
  */
 export const getOrderById = async (req: Request, res: Response) => {
   try {
-    await autoExpireKedaiOrders();
-
     const { id } = req.params;
     const rows = await getOrderByIdOrCode(id);
 
@@ -233,9 +381,15 @@ export const getOrderById = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
     }
 
+    await syncOrderStatusWithMidtrans(rows[0]);
+    await autoExpireKedaiOrders();
+
+    const updatedRows = await getOrderByIdOrCode(id);
+    const latestOrder = updatedRows && updatedRows.length > 0 ? updatedRows[0] : rows[0];
+
     res.json({
       success: true,
-      data: formatOrderRow(rows[0]),
+      data: formatOrderRow(latestOrder),
     });
   } catch (err) {
     console.error('[getOrderById]', err);
@@ -259,71 +413,24 @@ export const checkOrderPaymentStatus = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
     }
 
-    const serverKey = process.env.MIDTRANS_SERVER_KEY ||
-      'SB-Mid-server-cNRPfg50s3Xc.ZQuesNEDHdv';
-    const encodedAuth = Buffer.from(`${serverKey}:`).toString('base64');
-    const isProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true';
-    const midtransOrigin = isProduction
-      ? 'https://api.midtrans.com'
-      : 'https://api.sandbox.midtrans.com';
-    const statusResponse = await fetch(
-      `${midtransOrigin}/v2/${encodeURIComponent(orderCode)}/status`,
-      { headers: { Authorization: `Basic ${encodedAuth}`, Accept: 'application/json' } }
-    );
-
-    if (!statusResponse.ok) {
-      const body = await statusResponse.text();
-      return res.status(statusResponse.status === 404 ? 200 : 502).json({
-        success: statusResponse.status === 404,
-        payment_status: String(existing[0].payment_status || 'UNPAID').toUpperCase(),
-        transaction_status: statusResponse.status === 404 ? 'pending' : undefined,
-        message: statusResponse.status === 404
-          ? 'Transaksi belum ditemukan di Midtrans.'
-          : `Gagal mengecek status Midtrans: ${body}`,
-        data: formatOrderRow(existing[0]),
-      });
-    }
-
-    const midtransStatus: any = await statusResponse.json();
-    const transactionStatus = String(midtransStatus.transaction_status || '').toLowerCase();
-    const isPaid = transactionStatus === 'settlement' || transactionStatus === 'capture';
-    const targetId = (existing[0] as any).id;
-
-    let formattedPaymentMethod: string | null = null;
-    if (midtransStatus?.payment_type) {
-      formattedPaymentMethod = formatMidtransPaymentMethod(midtransStatus);
-      try {
-        await pool.execute(
-          'UPDATE orders SET payment_method = ?, updated_at = NOW() WHERE id = ? OR order_code = ?',
-          [formattedPaymentMethod, targetId, orderCode]
-        );
-      } catch (_) {}
-    }
-
-    if (isPaid) {
-      await payOrderById(targetId);
-      try {
-        await pool.execute(
-          "UPDATE transactions SET status = 'paid', transaction_status = ?, updated_at = NOW() WHERE order_id IN (?, ?)",
-          [transactionStatus === 'capture' ? 'capture' : 'settlement', targetId, orderCode]
-        );
-      } catch (_) {}
-    }
+    const syncResult = await syncOrderStatusWithMidtrans(existing[0]);
+    await autoExpireKedaiOrders();
 
     const updated = await getOrderByIdOrCode(orderCode);
-    const formattedOrder = formatOrderRow(updated[0]);
+    const latestOrder = updated && updated.length > 0 ? updated[0] : existing[0];
+    const formattedOrder = formatOrderRow(latestOrder);
     return res.json({
       success: true,
-      payment_status: String(updated[0].payment_status || 'UNPAID').toUpperCase(),
-      transaction_status: transactionStatus || 'pending',
+      payment_status: String(latestOrder.payment_status || 'UNPAID').toUpperCase(),
+      transaction_status: syncResult.transactionStatus || 'pending',
       payment_method: formattedOrder.payment_method,
       data: formattedOrder,
     });
   } catch (err: any) {
     console.error('[checkOrderPaymentStatus]', err);
-    return res.status(502).json({
+    return res.status(500).json({
       success: false,
-      message: 'Gagal mengecek status pembayaran Midtrans.',
+      message: 'Gagal mengecek status pembayaran pesanan.',
     });
   }
 };
@@ -520,23 +627,31 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ success: false, message: 'Status wajib diisi.' });
     }
 
-    // Normalisasi order_status ke 'Menunggu' | 'Disiapkan' | 'Selesai'
-    let targetOrderStatus = 'Menunggu';
-    let targetStatus = 'menunggu';
+    // Normalisasi order_status ke 'Menunggu' | 'Disiapkan' | 'Selesai' | 'Batal'
+    let targetOrderStatus = '';
+    let targetStatus = '';
 
-    const lower = inputStatus.toLowerCase();
-    if (lower === 'disiapkan' || lower === 'sedang diproses' || lower === 'diproses') {
+    const lower = String(inputStatus).trim().toLowerCase();
+    if (['menunggu', 'pending', 'waiting', 'antri'].includes(lower)) {
+      targetOrderStatus = 'Menunggu';
+      targetStatus = 'menunggu';
+    } else if (['disiapkan', 'sedang diproses', 'diproses', 'sedang disiapkan', 'proses', 'preparing', 'processing'].includes(lower)) {
       targetOrderStatus = 'Disiapkan';
       targetStatus = 'disiapkan';
-    } else if (lower === 'selesai' || lower === 'selesai dinikmati' || lower === 'completed') {
+    } else if (['selesai', 'selesai dinikmati', 'completed', 'complete', 'done', 'finished'].includes(lower)) {
       targetOrderStatus = 'Selesai';
       targetStatus = 'selesai';
-    } else if (lower === 'diantar' || lower === 'dalam pengantaran') {
+    } else if (['diantar', 'dalam pengantaran'].includes(lower)) {
       targetOrderStatus = 'Disiapkan';
       targetStatus = 'diantar';
-    } else if (lower === 'siap_diambil' || lower === 'siap diambil') {
+    } else if (['siap_diambil', 'siap diambil', 'siap', 'ready'].includes(lower)) {
       targetOrderStatus = 'Disiapkan';
       targetStatus = 'siap_diambil';
+    } else if (['batal', 'cancelled', 'canceled'].includes(lower)) {
+      targetOrderStatus = 'Batal';
+      targetStatus = 'batal';
+    } else {
+      return res.status(400).json({ success: false, message: 'Status pesanan tidak valid.' });
     }
 
     const existing = await getOrderByIdOrCode(id);
@@ -550,7 +665,10 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
     // Ambil user_id dari JWT (admin) atau dari baris order (user pemesan)
     const userId: number | null = orderRow.user_id || null;
 
-    await updateOrderStatusById(targetOrderStatus, targetStatus, targetId);
+    await pool.execute(
+      'UPDATE orders SET order_status = ?, status = ?, updated_at = NOW() WHERE id = ?',
+      [targetOrderStatus, targetStatus, targetId]
+    );
 
     // Kirim notifikasi ke user pemesan sesuai status baru
     let notifTitle = 'Update Status Pesanan';

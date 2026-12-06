@@ -117,26 +117,44 @@ export const createOrder = async (req: Request, res: Response) => {
   }
 };
 
-/** PATCH /api/kedai/orders/:id/status */
+/** PATCH / PUT /api/kedai/orders/:id/status */
 export const updateStatus = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const statusInput = String(req.body.order_status || req.body.status || '').toLowerCase();
+    const rawStatus = String(req.body.order_status || req.body.status || '').trim().toLowerCase();
 
-    // Normalisasi status yang didukung
-    const validStatuses = ['menunggu', 'disiapkan', 'selesai', 'diantar', 'siap_diambil'];
-    if (!validStatuses.includes(statusInput)) {
+    let statusInput = '';
+    let orderStatusLabel = '';
+    if (['menunggu', 'pending', 'waiting', 'antri'].includes(rawStatus)) {
+      statusInput = 'menunggu';
+      orderStatusLabel = 'Menunggu';
+    } else if (['disiapkan', 'sedang diproses', 'diproses', 'sedang disiapkan', 'proses', 'preparing', 'processing'].includes(rawStatus)) {
+      statusInput = 'disiapkan';
+      orderStatusLabel = 'Disiapkan';
+    } else if (['diantar', 'dalam pengantaran'].includes(rawStatus)) {
+      statusInput = 'diantar';
+      orderStatusLabel = 'Disiapkan';
+    } else if (['siap_diambil', 'siap diambil', 'siap', 'ready'].includes(rawStatus)) {
+      statusInput = 'siap_diambil';
+      orderStatusLabel = 'Disiapkan';
+    } else if (['selesai', 'selesai dinikmati', 'completed', 'complete', 'done', 'finished'].includes(rawStatus)) {
+      statusInput = 'selesai';
+      orderStatusLabel = 'Selesai';
+    } else if (['batal', 'cancelled', 'canceled'].includes(rawStatus)) {
+      statusInput = 'batal';
+      orderStatusLabel = 'Batal';
+    } else {
       return res.status(400).json({ success: false, message: 'Status pesanan tidak valid.' });
     }
 
     const [result] = await pool.execute<ResultSetHeader>(
-      'UPDATE orders SET status = ?, order_status = ? WHERE id = ?',
-      [statusInput, statusInput, id]
+      'UPDATE orders SET status = ?, order_status = ?, updated_at = NOW() WHERE id = ? OR order_code = ?',
+      [statusInput, orderStatusLabel, id, id]
     );
     if (!result.affectedRows) return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
 
     // Ambil data order untuk mendapatkan user_id
-    const [rows] = await pool.execute<RowDataPacket[]>('SELECT * FROM orders WHERE id = ?', [id]);
+    const [rows] = await pool.execute<RowDataPacket[]>('SELECT * FROM orders WHERE id = ? OR order_code = ?', [id, id]);
     const orderRow = rows[0];
     const userId = orderRow?.user_id || null;
 

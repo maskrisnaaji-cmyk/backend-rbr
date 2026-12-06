@@ -885,6 +885,16 @@ export const createWorkshopProposal = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Judul lokakarya wajib diisi.' });
     }
 
+    let uploadedImageUrl = '';
+    if (req.file) {
+      const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+      const host = req.get('host') || `localhost:${process.env.PORT || 5000}`;
+      uploadedImageUrl = `${protocol}://${host}/uploads/workshops/${req.file.filename}`;
+    }
+
+    const finalImage = uploadedImageUrl || image || '';
+    const finalBannerImage = uploadedImageUrl || banner_image || image || '';
+
     const [result]: any = await pool.query(
       `INSERT INTO events
          (title, date, time, location, price, quota, sold, booked_count,
@@ -898,8 +908,8 @@ export const createWorkshopProposal = async (req: Request, res: Response) => {
         location || 'Belum ditentukan',
         price !== undefined ? Number(price) : 0,
         quota !== undefined ? Number(quota) : 50,
-        image || '',
-        banner_image || image || '',
+        finalImage,
+        finalBannerImage,
         category || 'Lokakarya',
         organizer_name || '',
         organizer_contact || '',
@@ -926,6 +936,7 @@ export const createWorkshopProposal = async (req: Request, res: Response) => {
       message: 'Pengajuan lokakarya berhasil dikirim. Menunggu persetujuan admin.',
       id: result.insertId,
       status_approval: 'pending',
+      image: finalImage,
     });
   } catch (err) {
     console.error('[createWorkshopProposal]', err);

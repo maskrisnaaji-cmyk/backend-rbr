@@ -1,3 +1,4 @@
+process.env.TZ = 'Asia/Jakarta';
 import crypto from 'crypto';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
@@ -125,6 +126,7 @@ app.use(
   '/uploads',
   express.static(path.join(__dirname, 'uploads'), {
     setHeaders: (res: Response, filePath: string) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
       if (path.extname(filePath).toLowerCase() === '.pdf') {
         const safeName = path.basename(filePath).replace(/[^\w.\- ()]/g, '_');
         res.setHeader('Content-Type', 'application/pdf');

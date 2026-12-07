@@ -12,9 +12,7 @@ dotenv.config({ path: path.resolve(__dirname, '.env') });
 
 // Pastikan folder publik untuk uploads dan efaksimili tersedia
 const efaksimiliDir = path.join(__dirname, 'uploads', 'efaksimili');
-if (!fs.existsSync(efaksimiliDir)) {
-  fs.mkdirSync(efaksimiliDir, { recursive: true });
-}
+try { if (!fs.existsSync(efaksimiliDir)) fs.mkdirSync(efaksimiliDir, { recursive: true }); } catch {}
 
 import authRoutes from './routes/authRoutes';
 import menuRoutes from './routes/menuRoutes';

@@ -13,6 +13,7 @@ import {
   findUserByEmailAndPhone,
   updateUserPassword,
   findUserByEmailOrPhone,
+  isUserVerifiedValue,
   updateUserName,
 } from '../models/userModel';
 import { createAuditLog } from '../models/transactionModel';
@@ -98,7 +99,13 @@ export const login = async (req: Request, res: Response) => {
     return res.status(200).json({
       message: 'Login berhasil.',
       token,
-      user: { id: user.id, name: user.name, email: user.email, role: user.role },
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        is_verified: isUserVerifiedValue(user.is_verified) ? 1 : 0,
+      },
     });
   } catch (err) {
     console.error('[login]', err);
@@ -476,6 +483,7 @@ export const googleLogin = async (req: Request, res: Response) => {
         email: user.email,
         phone: user.phone || null,
         role: user.role || 'user',
+        is_verified: isUserVerifiedValue(user.is_verified) ? 1 : 0,
         photoUrl: photoUrl || null,
       },
     });

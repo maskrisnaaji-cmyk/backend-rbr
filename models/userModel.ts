@@ -33,9 +33,15 @@ export const findUserEmailOnly = async (email: string) => {
   return rows as User[];
 };
 
+export const isUserVerifiedValue = (value: unknown): boolean => {
+  if (value === true || value === 1) return true;
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return ['1', 'true', 'verified', 'terverifikasi'].includes(normalized);
+};
+
 export const findUserForLogin = async (email: string) => {
   const [rows] = await pool.execute(
-    'SELECT id, name, email, password, role FROM users WHERE email = ?',
+    'SELECT id, name, email, password, role, is_verified FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1',
     [email]
   );
   return rows as User[];
@@ -43,7 +49,7 @@ export const findUserForLogin = async (email: string) => {
 
 export const findUserForGoogleLogin = async (email: string) => {
   const [rows] = await pool.execute(
-    'SELECT id, name, email, phone, role FROM users WHERE email = ?',
+    'SELECT id, name, email, phone, role, is_verified FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1',
     [email]
   );
   return rows as User[];
@@ -184,7 +190,7 @@ export const getUserById = async (id: number | string) => {
 
 export const getUserByEmail = async (email: string) => {
   const [rows] = await pool.execute(
-    'SELECT id, name, email, phone, role, is_verified, createdAt FROM users WHERE email = ?',
+    'SELECT id, name, email, phone, role, is_verified, createdAt FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) ORDER BY id ASC LIMIT 1',
     [email]
   );
   return rows as User[];

@@ -3,6 +3,7 @@ import pool from '../config/db';
 import {
   getAllMembers,
   getUserById,
+  isUserVerifiedValue,
   updateUserVerification,
   deleteUserById,
 } from '../models/userModel';
@@ -19,7 +20,7 @@ export async function getUsers(req: Request, res: Response) {
     const rows: any[] = await getAllMembers();
     const members = rows.map((u: any) => {
       const visitCount = Number(u.visit_count) || 0;
-      const isVerified = u.is_verified === 1 || u.is_verified === true || u.is_verified === '1';
+      const isVerified = isUserVerifiedValue(u.is_verified);
       return {
         id: Number(u.id),
         name: u.name,
@@ -122,6 +123,7 @@ export async function getProfile(req: Request, res: Response) {
     }
 
     const u = userRows[0];
+    const isVerified = isUserVerifiedValue(u.is_verified);
 
     let bukuPinjamCount = 0;
     let agendaBudayaCount = 0;
@@ -156,6 +158,9 @@ export async function getProfile(req: Request, res: Response) {
       email: u.email,
       phone: u.phone || null,
       role: u.role,
+      is_verified: isVerified ? 1 : 0,
+      verified: isVerified,
+      status: isVerified ? 'Terverifikasi' : 'Menunggu Verifikasi',
       buku_pinjam_count: bukuPinjamCount,
       agenda_budaya_count: agendaBudayaCount,
       koleksi_suka_count: koleksiSukaCount,
@@ -186,7 +191,7 @@ export async function getRealtimeProfile(req: Request, res: Response) {
 
     if (rawUserId) {
       const [rows]: any = await pool.query(
-        'SELECT id, name, email, phone, role FROM users WHERE id = ? LIMIT 1',
+        'SELECT id, name, email, phone, role, is_verified FROM users WHERE id = ? LIMIT 1',
         [rawUserId]
       );
       if (rows && rows.length > 0) {
@@ -196,7 +201,7 @@ export async function getRealtimeProfile(req: Request, res: Response) {
 
     if (!userRow && rawEmail) {
       const [rows]: any = await pool.query(
-        'SELECT id, name, email, phone FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) ORDER BY id ASC LIMIT 1',
+        'SELECT id, name, email, phone, role, is_verified FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) ORDER BY id ASC LIMIT 1',
         [rawEmail]
       );
       if (rows && rows.length > 0) {
@@ -225,7 +230,7 @@ export async function getRealtimeProfile(req: Request, res: Response) {
       const newId = insertResult?.insertId;
       if (newId) {
         const [newRows]: any = await pool.query(
-          'SELECT id, name, email, phone, role FROM users WHERE id = ? LIMIT 1',
+          'SELECT id, name, email, phone, role, is_verified FROM users WHERE id = ? LIMIT 1',
           [newId]
         );
         if (newRows && newRows.length > 0) {
@@ -402,12 +407,18 @@ export async function getRealtimeProfile(req: Request, res: Response) {
       console.error('[getRealtimeProfile][ticket_transactions]', err);
     }
 
+    const userIsVerified = isUserVerifiedValue(userRow.is_verified);
+
     res.json({
       user: {
         id: userId,
         name: userRow.name,
         email: userEmail,
         phone: userRow.phone || null,
+        role: userRow.role || 'user',
+        is_verified: userIsVerified ? 1 : 0,
+        verified: userIsVerified,
+        status: userIsVerified ? 'Terverifikasi' : 'Menunggu Verifikasi',
         member_code: memberCode,
       },
       stats: {

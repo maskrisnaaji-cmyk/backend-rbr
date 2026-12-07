@@ -86,6 +86,12 @@ export function normalizeItems(items: any): any[] {
   return [];
 }
 
+function parseValidDate(value: unknown): Date | null {
+  if (!value) return null;
+  const parsed = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
 /**
  * Format data order dari database ke response JSON standar
  */
@@ -122,9 +128,16 @@ export function formatOrderRow(row: any, txRow?: any) {
     Number(String(row.total || '0').replace(/[^0-9]/g, '')) || 0;
 
   const now = new Date();
-  const createdAt = row.created_at ? new Date(row.created_at) : null;
+  const createdAt =
+    parseValidDate(row.created_at) ??
+    parseValidDate(txRow?.created_at) ??
+    parseValidDate(row.updated_at) ??
+    parseValidDate(txRow?.updated_at);
+  const paidAt = parseValidDate(row.paid_at);
+  const updatedAt = parseValidDate(row.updated_at) ?? parseValidDate(txRow?.updated_at);
+  const transactionTime = createdAt ?? paidAt ?? updatedAt;
   const expiredAt = row.expired_at
-    ? new Date(row.expired_at)
+    ? parseValidDate(row.expired_at)
     : (createdAt ? new Date(createdAt.getTime() + 30 * 60 * 1000) : null);
 
   const rawPaymentStatus = String(row.payment_status || 'UNPAID').trim().toUpperCase();
@@ -212,6 +225,9 @@ export function formatOrderRow(row: any, txRow?: any) {
     payment_method: row.payment_method || txRow?.payment_method || 'Kasir',
     time: row.time || 'Baru saja',
     created_at: createdAt ? createdAt.toISOString() : null,
+    paid_at: paidAt ? paidAt.toISOString() : null,
+    updated_at: updatedAt ? updatedAt.toISOString() : null,
+    transaction_time: transactionTime ? transactionTime.toISOString() : null,
     expired_at: expiredAt ? expiredAt.toISOString() : null,
     expiry_duration_seconds: 1800,
     is_expired: isExpired,
@@ -455,7 +471,7 @@ export const getOrderById = async (req: Request, res: Response) => {
     try {
       const orderIdCandidates = [latestOrder.id, latestOrder.order_code || latestOrder.id];
       const [txRows]: any = await pool.execute(
-        'SELECT status, transaction_status, payment_method, payment_type FROM transactions WHERE order_id IN (?, ?) ORDER BY id DESC LIMIT 1',
+        'SELECT status, transaction_status, payment_method, payment_type, created_at, updated_at FROM transactions WHERE order_id IN (?, ?) ORDER BY id DESC LIMIT 1',
         orderIdCandidates
       );
       if (Array.isArray(txRows) && txRows.length > 0) {

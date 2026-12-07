@@ -11,7 +11,7 @@ import {
   getTicketTransactionByOrderId,
 } from '../models/transactionModel';
 import { getCouponByCode } from '../models/couponModel';
-import { getUserById, getUserByEmail } from '../models/userModel';
+import { getUserById, getUserByEmail, isUserVerifiedValue } from '../models/userModel';
 import { createUserNotification } from '../models/notificationModel';
 import {
   getEventTiersWithActive,
@@ -49,7 +49,24 @@ interface ApplyCouponParams {
   subtotal: number;
   userId?: number | string;
   customerEmail?: string;
-  transactionCategory?: 'agenda' | 'kedai';
+  transactionCategory?: 'agenda' | 'kedai' | string;
+}
+
+const AGENDA_CATEGORY_ALIASES = new Set(['agenda', 'event', 'tiket', 'ticket']);
+const KEDAI_CATEGORY_ALIASES = new Set(['kedai', 'kedai kopi', 'coffee', 'kopi']);
+const ALL_CATEGORY_ALIASES = new Set(['all', 'semua', '']);
+
+function normalizeTransactionCategory(raw: unknown): 'agenda' | 'kedai' {
+  const normalized = String(raw || '').trim().toLowerCase();
+  return AGENDA_CATEGORY_ALIASES.has(normalized) ? 'agenda' : 'kedai';
+}
+
+function normalizeCouponScope(raw: unknown): 'all' | 'agenda' | 'kedai' | string {
+  const normalized = String(raw || '').trim().toLowerCase();
+  if (ALL_CATEGORY_ALIASES.has(normalized)) return 'all';
+  if (AGENDA_CATEGORY_ALIASES.has(normalized)) return 'agenda';
+  if (KEDAI_CATEGORY_ALIASES.has(normalized)) return 'kedai';
+  return normalized;
 }
 
 interface ApplyCouponResult {
@@ -83,12 +100,13 @@ export const applyCouponDiscount = async ({
 
   const coupon: any = coupons[0];
 
-  const applicableTo = String(coupon.applicable_to || 'all').toLowerCase();
-  const normalizedOrderType = transactionCategory === 'agenda' ? 'agenda' : 'kedai';
-  if (applicableTo !== 'all' && applicableTo !== normalizedOrderType) {
+  const rawApplicableTo = String(coupon.applicable_to || '').trim();
+  const normalizedScope = normalizeCouponScope(rawApplicableTo || 'all');
+  const normalizedOrderType = normalizeTransactionCategory(transactionCategory);
+  if (normalizedScope !== 'all' && normalizedScope !== normalizedOrderType) {
     return {
       valid: false,
-      message: `Kupon promo "${cleanCode}" hanya berlaku untuk transaksi ${applicableTo === 'agenda' ? 'agenda' : 'kedai kopi'}.`,
+      message: `Kupon promo "${cleanCode}" hanya berlaku untuk transaksi ${normalizedScope === 'agenda' ? 'agenda' : 'kedai kopi'}.`,
       discountAmount: 0,
     };
   }
@@ -103,13 +121,13 @@ export const applyCouponDiscount = async ({
     };
   }
 
-  // Periksa kecocokan kategori kupon (maroon/agenda vs amber/kedai)
-  if (transactionCategory) {
-    const theme = String(coupon.theme || 'maroon').toLowerCase();
-    const isKedaiCoupon = theme === 'amber' || theme === 'kedai';
-    const isAgendaCoupon = theme === 'maroon' || theme === 'agenda';
+  // Fallback pengecekan theme hanya jika kolom applicable_to tidak diisi secara eksplisit
+  if (transactionCategory && !rawApplicableTo) {
+    const theme = String(coupon.theme || 'maroon').trim().toLowerCase();
+    const isKedaiCoupon = theme === 'amber' || KEDAI_CATEGORY_ALIASES.has(theme);
+    const isAgendaCoupon = theme === 'maroon' || AGENDA_CATEGORY_ALIASES.has(theme);
 
-    if (transactionCategory === 'agenda' && isKedaiCoupon) {
+    if (normalizedOrderType === 'agenda' && isKedaiCoupon) {
       return {
         valid: false,
         message: 'Kupon ini hanya berlaku untuk transaksi Kedai Kopi.',
@@ -117,7 +135,7 @@ export const applyCouponDiscount = async ({
       };
     }
 
-    if (transactionCategory === 'kedai' && isAgendaCoupon) {
+    if (normalizedOrderType === 'kedai' && isAgendaCoupon) {
       return {
         valid: false,
         message: 'Kupon ini hanya berlaku untuk pembayaran Tiket Agenda.',
@@ -139,7 +157,7 @@ export const applyCouponDiscount = async ({
       if (users.length > 0) user = users[0];
     }
 
-    const isUserVerified = user && (user.is_verified === 1 || user.is_verified === true || user.is_verified === '1');
+    const isUserVerified = Boolean(user && isUserVerifiedValue(user.is_verified));
     if (!isUserVerified) {
       return {
         valid: false,
@@ -315,6 +333,11 @@ export const createCharge = async (req: Request, res: Response) => {
       });
     }
 
+    const rawOrderTypeForCoupon = String(order_type || '').toLowerCase().trim();
+    const isAgendaCharge =
+      AGENDA_CATEGORY_ALIASES.has(rawOrderTypeForCoupon) ||
+      Boolean(event_id || req.body.eventId);
+
     // Terapkan kupon promo jika diberikan
     const code = coupon_code || promo_code || req.body.code;
     let discountAmount = 0;
@@ -324,9 +347,9 @@ export const createCharge = async (req: Request, res: Response) => {
       const discountResult = await applyCouponDiscount({
         couponCode: code,
         subtotal: amount,
-        userId: user_id,
-        customerEmail: customer_email,
-        transactionCategory: 'agenda',
+        userId: resolvedTicketUserId ?? user_id,
+        customerEmail: resolvedBuyerEmail || customer_email,
+        transactionCategory: isAgendaCharge ? 'agenda' : 'kedai',
       });
 
       if (!discountResult.valid) {
@@ -670,7 +693,7 @@ export const createCharge = async (req: Request, res: Response) => {
     }
 
     // Jika transaksi adalah tiket acara, simpan ke ticket_transactions & potong kuota tier
-    if (order_type === 'ticket' || event_id) {
+    if (isAgendaCharge) {
       try {
         const evId = event_id || req.body.eventId;
         const ttResult = await createTicketTransaction(
@@ -811,7 +834,12 @@ export const createTransaction = async (req: Request, res: Response) => {
     let parsedItems: any[] = [];
     let subtotal = 0;
 
-    if (order_type === 'ticket' || event_id) {
+    const rawSnapOrderType = String(order_type || '').toLowerCase().trim();
+    const isAgendaSnap =
+      AGENDA_CATEGORY_ALIASES.has(rawSnapOrderType) ||
+      Boolean(event_id || req.body.eventId);
+
+    if (isAgendaSnap) {
       const evId = event_id || req.body.eventId;
       if (!evId) {
         return res.status(400).json({
@@ -906,9 +934,9 @@ export const createTransaction = async (req: Request, res: Response) => {
       const discountResult = await applyCouponDiscount({
         couponCode: code,
         subtotal,
-        userId: user_id,
-        customerEmail: customer_email,
-        transactionCategory: 'kedai',
+        userId: resolvedTicketUserId ?? user_id,
+        customerEmail: resolvedBuyerEmail || customer_email,
+        transactionCategory: isAgendaSnap ? 'agenda' : 'kedai',
       });
 
       if (!discountResult.valid) {
@@ -985,7 +1013,7 @@ export const createTransaction = async (req: Request, res: Response) => {
       console.warn('[paymentController] Simpan transactions error:', dbErr.message);
     }
 
-    if (order_type === 'ticket' || event_id) {
+    if (isAgendaSnap) {
       try {
         const evId = event_id || req.body.eventId;
         const ttResult = await createTicketTransaction(

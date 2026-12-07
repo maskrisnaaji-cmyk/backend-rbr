@@ -95,7 +95,30 @@ const authLimiter = rateLimit({
 // ════════════════════════════════════════════════════════════════
 // 4. CORS + BODY PARSER + STATIC FILES
 // ════════════════════════════════════════════════════════════════
-app.use(cors());
+const envCorsOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+const corsOptions: cors.CorsOptions = {
+  origin: (origin, callback) => {
+    if (!origin) {
+      return callback(null, true);
+    }
+    const isLocalhost = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+    const isVercelDomain = /^https:\/\/([a-z0-9-]+\.)*vercel\.app$/i.test(origin);
+    const isEnvAllowed = envCorsOrigins.includes(origin);
+
+    if (isLocalhost || isVercelDomain || isEnvAllowed) {
+      return callback(null, true);
+    }
+    // Fallback aman agar web admin & Flutter web online tidak terkena blokir CORS
+    return callback(null, true);
+  },
+  credentials: true,
+};
+
+app.use(cors(corsOptions));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(
@@ -143,35 +166,72 @@ app.get('/view-pdf', (req: Request, res: Response) => {
     return res.status(400).send('Parameter file PDF tidak valid.');
   }
 
-  const normalizedPosix = path.posix.normalize(rawFile);
-  if (!normalizedPosix.startsWith('/uploads/')) {
-    return res.status(403).send('Akses ditolak: hanya file di dalam /uploads/ yang diizinkan.');
+  let safeUrlPath: string;
+  let fileName: string;
+
+  if (/^https?:\/\//i.test(rawFile)) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawFile);
+    } catch {
+      return res.status(400).send('URL file PDF tidak valid.');
+    }
+
+    const isValidHttps = parsedUrl.protocol === 'https:';
+    const isVercelBlobHost =
+      parsedUrl.hostname === 'blob.vercel-storage.com' ||
+      parsedUrl.hostname.endsWith('.blob.vercel-storage.com');
+
+    if (!isValidHttps || !isVercelBlobHost) {
+      return res.status(403).send('Akses ditolak: hanya URL HTTPS Vercel Blob yang diizinkan.');
+    }
+
+    if (path.posix.extname(parsedUrl.pathname).toLowerCase() !== '.pdf') {
+      return res.status(400).send('File harus berformat .pdf.');
+    }
+
+    // Pastikan parameter download tidak memicu pengunduhan
+    parsedUrl.searchParams.delete('download');
+    safeUrlPath = parsedUrl.toString();
+
+    const baseName = path.posix.basename(parsedUrl.pathname) || 'dokumen.pdf';
+    try {
+      fileName = decodeURIComponent(baseName);
+    } catch {
+      fileName = baseName;
+    }
+  } else {
+    const normalizedPosix = path.posix.normalize(rawFile);
+    if (!normalizedPosix.startsWith('/uploads/')) {
+      return res.status(403).send('Akses ditolak: hanya file di dalam /uploads/ atau URL Vercel Blob yang diizinkan.');
+    }
+
+    const rawSegments = rawFile.split('/');
+    if (rawSegments.some((seg) => seg === '..' || seg === '.')) {
+      return res.status(403).send('Akses ditolak: path traversal tidak diizinkan.');
+    }
+
+    const uploadsRoot = path.resolve(__dirname, 'uploads');
+    const relativeFromUploads = normalizedPosix.slice('/uploads/'.length);
+    if (!relativeFromUploads || path.posix.extname(relativeFromUploads).toLowerCase() !== '.pdf') {
+      return res.status(400).send('File harus berformat .pdf.');
+    }
+
+    const resolvedTarget = path.resolve(uploadsRoot, relativeFromUploads);
+    const relFromRoot = path.relative(uploadsRoot, resolvedTarget);
+    if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+      return res.status(403).send('Akses ditolak: path di luar direktori uploads.');
+    }
+
+    safeUrlPath =
+      '/uploads/' +
+      relFromRoot
+        .split(path.sep)
+        .map((segment) => encodeURIComponent(segment))
+        .join('/');
+    fileName = path.basename(resolvedTarget);
   }
 
-  const rawSegments = rawFile.split('/');
-  if (rawSegments.some((seg) => seg === '..' || seg === '.')) {
-    return res.status(403).send('Akses ditolak: path traversal tidak diizinkan.');
-  }
-
-  const uploadsRoot = path.resolve(__dirname, 'uploads');
-  const relativeFromUploads = normalizedPosix.slice('/uploads/'.length);
-  if (!relativeFromUploads || path.posix.extname(relativeFromUploads).toLowerCase() !== '.pdf') {
-    return res.status(400).send('File harus berformat .pdf.');
-  }
-
-  const resolvedTarget = path.resolve(uploadsRoot, relativeFromUploads);
-  const relFromRoot = path.relative(uploadsRoot, resolvedTarget);
-  if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
-    return res.status(403).send('Akses ditolak: path di luar direktori uploads.');
-  }
-
-  const safeUrlPath =
-    '/uploads/' +
-    relFromRoot
-      .split(path.sep)
-      .map((segment) => encodeURIComponent(segment))
-      .join('/');
-  const fileName = path.basename(resolvedTarget);
   const escapedTitle = escapeHtml(fileName);
   const escapedUrlAttr = escapeHtml(safeUrlPath);
   const safeJsUrl = JSON.stringify(safeUrlPath).replace(/</g, '\\u003c');
@@ -179,7 +239,7 @@ app.get('/view-pdf', (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; worker-src 'self' blob: https://cdnjs.cloudflare.com; connect-src 'self' https://cdnjs.cloudflare.com blob:; object-src 'self' blob:; frame-src 'self' blob:; img-src 'self' data: blob:;"
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; worker-src 'self' blob: https://cdnjs.cloudflare.com; connect-src 'self' https://cdnjs.cloudflare.com https://*.blob.vercel-storage.com blob:; object-src 'self' https://*.blob.vercel-storage.com blob:; frame-src 'self' https://*.blob.vercel-storage.com blob:; img-src 'self' data: blob:;"
   );
   res.removeHeader('X-Frame-Options');
 

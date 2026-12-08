@@ -3,17 +3,23 @@ import {
   getUsers,
   getProfile,
   getRealtimeProfile,
+  updateProfile,
   toggleFavorite,
   createReview,
   verifyUser,
   deleteUser,
 } from '../controllers/userController';
-import { verifyToken } from '../middleware/authMiddleware';
+import { verifyToken, optionalVerifyToken } from '../middleware/authMiddleware';
 
 const router = express.Router();
 
 // GET /api/users/realtime-profile — Profil realtime berdasarkan email atau userId
 router.get('/realtime-profile', getRealtimeProfile);
+
+// PUT/PATCH/POST /api/users/profile & /api/members/profile — Update nama/email profil (email & Google)
+router.put('/profile', optionalVerifyToken, updateProfile);
+router.patch('/profile', optionalVerifyToken, updateProfile);
+router.post('/profile', optionalVerifyToken, updateProfile);
 
 // POST /api/users/favorites/toggle — Tambah/hapus buku favorit berdasarkan email
 router.post('/favorites/toggle', toggleFavorite);

@@ -9,6 +9,7 @@ import {
 } from '../models/userModel';
 import { syncOrderStatusWithMidtrans } from './orderController';
 import { syncTicketStatusWithMidtrans } from './paymentController';
+import { extractUserId } from '../middleware/authMiddleware';
 
 /**
  * GET /api/users & GET /api/members
@@ -521,10 +522,145 @@ export async function createReview(req: Request, res: Response) {
   }
 }
 
+/**
+ * PUT/PATCH /api/users/profile & /api/members/profile
+ * Memperbarui nama (dan/atau email) profil pengguna yang sedang login (email maupun Google).
+ */
+export async function updateProfile(req: Request, res: Response) {
+  try {
+    const newName = req.body.name ? String(req.body.name).trim() : '';
+    const newEmail = req.body.email ? String(req.body.email).trim() : '';
+    const currentEmail = req.body.currentEmail
+      ? String(req.body.currentEmail).trim()
+      : newEmail;
+    const authUser = (req as any).user;
+    const tokenUserId = extractUserId(req as any);
+    const tokenEmail = authUser?.email ? String(authUser.email).trim() : '';
+
+    if (!newName) {
+      return res.status(400).json({ message: 'Nama lengkap wajib diisi.' });
+    }
+
+    let userRow: any = null;
+
+    if (tokenUserId) {
+      const [rows]: any = await pool.query(
+        'SELECT id, name, email, phone, role, is_verified FROM users WHERE id = ? LIMIT 1',
+        [tokenUserId]
+      );
+      if (rows && rows.length > 0) {
+        userRow = rows[0];
+      }
+    }
+
+    const lookupEmail = currentEmail || tokenEmail;
+    if (!userRow && lookupEmail) {
+      const [rows]: any = await pool.query(
+        'SELECT id, name, email, phone, role, is_verified FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) ORDER BY id ASC LIMIT 1',
+        [lookupEmail]
+      );
+      if (rows && rows.length > 0) {
+        userRow = rows[0];
+      }
+    }
+
+    // Jika akun Google belum tercatat di MySQL, auto-insert dengan nama baru
+    if (!userRow && lookupEmail) {
+      let insertResult: any = null;
+      try {
+        const [result]: any = await pool.query(
+          'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+          [newName, newEmail || lookupEmail, 'GOOGLE_OAUTH', 'member']
+        );
+        insertResult = result;
+      } catch {
+        const [result]: any = await pool.query(
+          'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+          [newName, newEmail || lookupEmail, 'GOOGLE_OAUTH', 'user']
+        );
+        insertResult = result;
+      }
+
+      if (insertResult?.insertId) {
+        const [newRows]: any = await pool.query(
+          'SELECT id, name, email, phone, role, is_verified FROM users WHERE id = ? LIMIT 1',
+          [insertResult.insertId]
+        );
+        if (newRows && newRows.length > 0) {
+          userRow = newRows[0];
+        }
+      }
+    }
+
+    if (!userRow) {
+      return res.status(404).json({ message: 'Pengguna tidak ditemukan.' });
+    }
+
+    const userId = Number(userRow.id);
+    const existingEmail = String(userRow.email || '').trim();
+    const shouldUpdateEmail =
+      Boolean(newEmail) &&
+      newEmail.toLowerCase() !== existingEmail.toLowerCase();
+
+    if (shouldUpdateEmail) {
+      const [conflictRows]: any = await pool.query(
+        'SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND id <> ? LIMIT 1',
+        [newEmail, userId]
+      );
+      if (conflictRows && conflictRows.length > 0) {
+        return res.status(409).json({
+          message: 'Alamat email sudah digunakan oleh akun lain.',
+        });
+      }
+      await pool.query('UPDATE users SET name = ?, email = ? WHERE id = ?', [
+        newName,
+        newEmail,
+        userId,
+      ]);
+    } else {
+      await pool.query('UPDATE users SET name = ? WHERE id = ?', [
+        newName,
+        userId,
+      ]);
+    }
+
+    const [updatedRows]: any = await pool.query(
+      'SELECT id, name, email, phone, role, is_verified FROM users WHERE id = ? LIMIT 1',
+      [userId]
+    );
+    const updated = updatedRows?.[0] || {
+      id: userId,
+      name: newName,
+      email: shouldUpdateEmail ? newEmail : existingEmail,
+      phone: userRow.phone || null,
+      role: userRow.role || 'user',
+      is_verified: userRow.is_verified ?? 0,
+    };
+
+    res.json({
+      success: true,
+      message: 'Profil berhasil diperbarui.',
+      user: {
+        id: Number(updated.id),
+        name: updated.name,
+        email: updated.email,
+        phone: updated.phone || null,
+        role: updated.role,
+        is_verified: isUserVerifiedValue(updated.is_verified) ? 1 : 0,
+        member_code: `RBR-${updated.id}`,
+      },
+    });
+  } catch (err: any) {
+    console.error('[updateProfile]', err);
+    res.status(500).json({ message: 'Gagal memperbarui profil pengguna.' });
+  }
+}
+
 module.exports = {
   getUsers,
   getProfile,
   getRealtimeProfile,
+  updateProfile,
   toggleFavorite,
   createReview,
   verifyUser,

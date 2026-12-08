@@ -425,8 +425,8 @@ export const googleLogin = async (req: Request, res: Response) => {
     if (rows.length > 0) {
       user = rows[0];
 
-      // Jika nama pengguna sebelumnya generik atau kosong, perbarui dengan nama display Google jika tersedia
-      if ((!user.name || user.name.trim().length === 0 || user.name === fallbackName) && candidateName !== fallbackName) {
+      // Hanya isi nama jika kolom nama di database masih kosong (jangan pernah menimpa nama yang sudah diubah user)
+      if ((!user.name || user.name.trim().length === 0) && candidateName.length > 0) {
         try {
           await updateUserName(candidateName, user.id);
           user.name = candidateName;

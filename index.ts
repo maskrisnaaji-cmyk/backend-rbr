@@ -471,6 +471,7 @@ app.use('/api/orders',       orderRoutes);
 app.use('/api/kedai/orders', orderRoutes);
 app.use('/api/coupons',      couponRoutes);
 app.use('/api/users',        userRoutes);
+app.use('/api/user',         userRoutes);
 app.use('/api/members',      userRoutes);
 app.use('/api/dashboard',    dashboardRoutes);
 app.use('/api/presale', presaleRoutes);
